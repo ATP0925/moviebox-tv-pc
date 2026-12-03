@@ -20,14 +20,21 @@ function Download-FileSafe($Url, $OutFile) {
         return
     }
     Write-Step "Downloading $(Split-Path $OutFile -Leaf)..."
-    & curl.exe -fL --retry 2 --connect-timeout 25 "$Url" -o "$OutFile"
-    if ($LASTEXITCODE -ne 0) {
+    $curlExe = "$env:SystemRoot\System32\curl.exe"
+    if (Test-Path $curlExe) {
+        & $curlExe -fL --retry 2 --connect-timeout 25 "$Url" -o "$OutFile"
+        if ($LASTEXITCODE -eq 0) { return }
         Write-Warn "Retrying download..."
-        & curl.exe -fLk --retry 2 --connect-timeout 25 "$Url" -o "$OutFile"
-        if ($LASTEXITCODE -ne 0) {
-            throw "Failed to download: $Url"
-        }
+        & $curlExe -fLk --retry 2 --connect-timeout 25 "$Url" -o "$OutFile"
+        if ($LASTEXITCODE -eq 0) { return }
     }
+    try {
+        [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12 -bor 3072
+        $wc = New-Object System.Net.WebClient
+        $wc.DownloadFile($Url, $OutFile)
+        if ((Test-Path $OutFile) -and ((Get-Item $OutFile).Length -gt 10240)) { return }
+    } catch {}
+    throw "Failed to download: $Url"
 }
 
 function Expand-ZipFast($ZipPath, $DestDir) {
@@ -160,9 +167,23 @@ if ($ramGB -lt 3.5) {
     if ($cont -notmatch "^[Yy]") { throw "User chose Direct Mode for low RAM." }
 }
 
-# 5. Install Portable Python (so moviebox_controller.py runs without pre-installed Python)
+# 4.5 Brand-New PC Check: Microsoft Visual C++ 2015-2022 x64 Runtime
 $cacheDir = Join-Path $RuntimeDir "_downloads"
 New-Item -ItemType Directory -Force -Path $cacheDir | Out-Null
+
+if (-not (Test-Path "$env:SystemRoot\System32\vcruntime140.dll") -or -not (Test-Path "$env:SystemRoot\System32\msvcp140.dll")) {
+    Write-Step "Installing Microsoft Visual C++ x64 Runtime (needed on brand-new Windows PC)..."
+    $vcExe = Join-Path $cacheDir "vc_redist.x64.exe"
+    try {
+        Download-FileSafe "https://aka.ms/vs/17/release/vc_redist.x64.exe" $vcExe
+        Start-Process $vcExe -ArgumentList "/install /quiet /norestart" -Verb RunAs -Wait -ErrorAction Stop
+        Write-Ok "Visual C++ x64 Runtime installed."
+    } catch {
+        Write-Warn "Skipped optional system VC++ Redist install (emulator bundles local copy)."
+    }
+}
+
+# 5. Install Portable Python (so moviebox_controller.py runs without pre-installed Python)
 
 $pyExe = Join-Path $RuntimeDir "python\pythonw.exe"
 if (-not (Test-Path $pyExe)) {
@@ -241,11 +262,29 @@ if (-not $cs.HypervisorPresent) {
         & $sdkManager "--sdk_root=$RuntimeDir" "extras;google;Android_Emulator_Hypervisor_Driver" | Out-Null
         $aehdSilent = Join-Path $RuntimeDir "extras\google\Android_Emulator_Hypervisor_Driver\silent_install.bat"
         if (Test-Path $aehdSilent) {
+            Write-Step "Installing Android Emulator Hypervisor Driver (Admin prompt may appear)..."
             Start-Process "cmd.exe" -ArgumentList "/c `"$aehdSilent`"" -Verb RunAs -Wait -ErrorAction Stop
         }
     } catch {
-        Write-Warn "Skipping optional AEHD driver elevation."
+        Write-Warn "AEHD driver install was skipped or declined."
     }
+}
+
+# Verify Emulator Hardware Acceleration (AEHD / WHPX) on brand-new PC
+$emuCheck = Join-Path $RuntimeDir "emulator\emulator-check.exe"
+if (Test-Path $emuCheck) {
+    $accelOut = (& $emuCheck accel 2>&1) -join "`n"
+    if ($LASTEXITCODE -ne 0) {
+        Write-Warn "Emulator hypervisor not active yet ($accelOut). Enabling Windows Hypervisor Platform..."
+        try {
+            Start-Process "dism.exe" -ArgumentList "/Online /Enable-Feature /FeatureName:HypervisorPlatform /All /NoRestart" -Verb RunAs -Wait -ErrorAction Stop
+        } catch {}
+        $null = (& $emuCheck accel 2>&1)
+        if ($LASTEXITCODE -ne 0) {
+            throw "Windows enabled Hypervisor/Virtualization support or requires UAC approval. Please RESTART the PC once (and verify BIOS VT-x/SVM is ON), then run this installer again."
+        }
+    }
+    Write-Ok "Hardware acceleration verified usable."
 }
 
 # 10. Create & Tune Low-Spec AVD

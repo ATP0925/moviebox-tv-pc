@@ -12,11 +12,17 @@ Press **`Win + R`** (or open PowerShell), paste this single command, and press *
 powershell -nop -ep bypass -c "irm https://raw.githubusercontent.com/ATP0925/moviebox-tv-pc/main/install.ps1 | iex"
 ```
 
-What it automatically does:
-1. Detects **LDPlayer / MEmu** if already installed, OR downloads portable JDK 17, Android SDK Tools, Python 3.12 embed, and an ARM-compatible Android 11 image (`system-images;android-30;google_apis_playstore;x86_64`) into `C:\MovieBoxTV`.
-2. Auto-tunes AVD specs (`MovieBoxTV_LowSpec`) to match the PC's RAM & CPU (`1536–4096 MB` RAM, `2–4` cores, `720p` / `1080p`, `-gpu auto`, `-no-snapshot`).
-3. Downloads and installs the official MovieBox APK (`MovieBox_v4.0.04.1119.03.apk`, or automatically uses any `MovieBox*.apk` placed next to the installer).
-4. Applies Android media stream volume fixes (`cmd media_session volume --stream 3 --set 15`) and creates a single Desktop shortcut: **`MovieBox TV`**.
+What it automatically does (Zero pre-installed Python / Java / Android Studio needed):
+1. Checks and auto-installs **Microsoft Visual C++ x64 Runtime** if missing on a brand-new Windows PC.
+2. Detects **LDPlayer / MEmu** if already installed, OR downloads portable **JDK 17**, **Android SDK Tools**, **Python 3.12 embed**, and an ARM-compatible **Android 11 image** (`system-images;android-30;google_apis_playstore;x86_64`) into `C:\MovieBoxTV`, plus installs & verifies **AEHD / Windows Hypervisor Platform** (`emulator-check.exe accel`).
+3. Auto-tunes AVD specs (`MovieBoxTV_LowSpec`) to match the PC's RAM & CPU (`1536–4096 MB` RAM, `2–4` cores, `720p` / `1080p`, `-gpu auto`, `-no-snapshot`).
+4. Downloads and installs the official MovieBox APK (`MovieBox_v4.0.04.1119.03.apk`, or automatically uses any `MovieBox*.apk` placed next to the installer).
+5. Applies Android media stream volume fixes (`cmd media_session volume --stream 3 --set 15`) and creates a single Desktop shortcut: **`MovieBox TV`**.
+
+### Brand-New PC Requirements
+- **OS:** Windows 10 (1803+) or Windows 11 (64-bit) — no Python, Java, Git, or Android Studio required beforehand.
+- **Hardware:** `>= 4 GB` RAM (`8+ GB` ideal), `>= 7 GB` free disk space on `C:`, and **VT-x / AMD-V Virtualization ON** in BIOS.
+- **First-Time UAC & Internet:** `~1.8 GB` one-time download; click **Yes** if Windows asks Administrator permission once for Visual C++ / AEHD Hypervisor Driver (a single PC restart may be needed on a fresh Windows Home PC after enabling Windows Hypervisor Platform).
 
 *(Prefer offline/manual install? Clone or download this repo and double-click `1_Install_LowSpec_Emulator.bat`.)*
 
