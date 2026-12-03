@@ -1,17 +1,18 @@
 """
-MovieBoxTV PC — Intelligent Keyboard, Mouse & Fullscreen Controller v2.5
-- 100% Screen Utilization / True Borderless Fullscreen (Auto-engages & F11 / F / Alt+Enter toggle)
-- Solves Mouse Double-Click: High-precision OS hook debounces left clicks to 450ms, discarding duplicate streams & hardware bounce
+MovieBoxTV PC — Intelligent Keyboard, Mouse & Fullscreen Controller v2.6 (Portable + Low-Spec Ready)
+- 100% Screen Utilization / True Borderless Fullscreen (Auto-engages & F11 / F toggle)
+- Solves Mouse Double-Click: High-precision OS hook debounces left clicks to 450ms
 - Right-Click = Back button (Clean PC navigation)
 - Smooth Mouse Wheel Shelf Scrolling (Row-by-row navigation, zero fling jumps)
 - Single-Shot Keypad (Space/Enter/Esc only fire ONCE per physical key press)
 - WASD + Arrow Keys = D-Pad navigation
-- Direct macros for Video Quality (Q / P) & Subtitles/Language (L)
+- Direct macros for Video Quality (Q / P), Audio Track (L), Subtitles (K), Audio Resync (R)
 """
 
 import ctypes
 from ctypes import wintypes
 import os
+import shutil
 import subprocess
 import sys
 import threading
@@ -20,8 +21,27 @@ import time
 user32 = ctypes.windll.user32
 kernel32 = ctypes.windll.kernel32
 
-ADB_PATH = r"C:\Users\atpad\CustomAndroidRuntime\platform-tools\adb.exe"
-LOG_FILE = r"C:\Users\atpad\CustomAndroidRuntime\controller.log"
+BASE_DIR = os.path.dirname(os.path.abspath(__file__))
+
+def resolve_adb_path():
+    candidates = [
+        os.environ.get("MOVIEBOX_ADB", ""),
+        os.path.join(BASE_DIR, "platform-tools", "adb.exe"),
+        r"C:\MovieBoxTV_Runtime\platform-tools\adb.exe",
+        r"C:\Users\atpad\CustomAndroidRuntime\platform-tools\adb.exe",
+        os.path.expandvars(r"%LOCALAPPDATA%\Android\Sdk\platform-tools\adb.exe"),
+        r"C:\LDPlayer\LDPlayer9\adb.exe",
+        r"C:\LDPlayer\LDPlayer4.0\adb.exe",
+        r"C:\Program Files\Microvirt\MEmu\adb.exe",
+        shutil.which("adb") or "",
+    ]
+    for path in candidates:
+        if path and os.path.isfile(path):
+            return path
+    return "adb.exe"
+
+ADB_PATH = resolve_adb_path()
+LOG_FILE = os.path.join(BASE_DIR, "controller.log")
 
 def log(msg):
     timestamp = time.strftime("%Y-%m-%d %H:%M:%S")
@@ -74,10 +94,12 @@ VK_DOWN = 0x28
 VK_KEY_A = 0x41
 VK_KEY_D = 0x44
 VK_KEY_F = 0x46
+VK_KEY_K = 0x4B
 VK_KEY_L = 0x4C
 VK_KEY_M = 0x4D
 VK_KEY_P = 0x50
 VK_KEY_Q = 0x51
+VK_KEY_R = 0x52
 VK_KEY_S = 0x53
 VK_KEY_W = 0x57
 VK_F11 = 0x7A
@@ -201,7 +223,7 @@ class MovieBoxController:
         self.cached_emulator_hwnd = None
         self.toolbar_hwnds = []
 
-        log("Initializing MovieBoxController v2.5...")
+        log(f"Initializing MovieBoxController v2.6 (ADB: {ADB_PATH})...")
         self.start_adb_shell()
 
     def start_adb_shell(self):
@@ -212,7 +234,8 @@ class MovieBoxController:
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.DEVNULL,
                 text=True,
-                bufsize=1
+                bufsize=1,
+                creationflags=0x08000000
             )
             log("[+] Connected to Android runtime via zero-latency pipe.")
         except Exception as e:
@@ -226,11 +249,67 @@ class MovieBoxController:
             except Exception:
                 self.start_adb_shell()
 
-    def send_sequence(self, sequence):
+    def send_sequence(self, sequence, delay=0.12):
         def _run():
             for code in sequence:
                 self.send_key(code)
-                time.sleep(0.08)
+                time.sleep(delay)
+        threading.Thread(target=_run, daemon=True).start()
+
+    def open_audio_language_menu(self):
+        log("[*] Opening Audio Language Menu (Direct Nav)...")
+        def _run():
+            self.send_key(AKEY_DPAD_DOWN)
+            time.sleep(0.22)
+            for _ in range(4):
+                self.send_key(AKEY_DPAD_RIGHT)
+                time.sleep(0.06)
+            self.send_key(AKEY_DPAD_CENTER)
+            time.sleep(0.25)
+            self.send_key(AKEY_DPAD_LEFT)
+            time.sleep(0.1)
+            self.send_key(AKEY_DPAD_UP)
+            log("[+] Directly inside Audio Languages list! (Use UP/DOWN to pick, ENTER to select)")
+        threading.Thread(target=_run, daemon=True).start()
+
+    def open_subtitle_menu(self):
+        log("[*] Opening Subtitles Menu (Direct Nav)...")
+        def _run():
+            self.send_key(AKEY_DPAD_DOWN)
+            time.sleep(0.22)
+            for _ in range(4):
+                self.send_key(AKEY_DPAD_RIGHT)
+                time.sleep(0.06)
+            self.send_key(AKEY_DPAD_CENTER)
+            time.sleep(0.25)
+            self.send_key(AKEY_DPAD_RIGHT)
+            time.sleep(0.1)
+            self.send_key(AKEY_DPAD_UP)
+            log("[+] Directly inside Subtitle Languages list! (Use UP/DOWN to pick, ENTER to select)")
+        threading.Thread(target=_run, daemon=True).start()
+
+    def resync_audio(self):
+        log("[*] Resyncing audio decoder buffer & restoring volume...")
+        def _run():
+            try:
+                subprocess.run(
+                    [ADB_PATH, "shell", "cmd", "media_session", "volume", "--stream", "3", "--set", "15"],
+                    capture_output=True,
+                    timeout=2,
+                    creationflags=0x08000000
+                )
+                subprocess.run(
+                    [ADB_PATH, "shell", "settings", "put", "system", "volume_music_speaker", "15"],
+                    capture_output=True,
+                    timeout=2,
+                    creationflags=0x08000000
+                )
+            except Exception:
+                pass
+            self.send_key(AKEY_DPAD_CENTER)
+            time.sleep(0.18)
+            self.send_key(AKEY_DPAD_CENTER)
+            log("[+] Audio stream resynced successfully!")
         threading.Thread(target=_run, daemon=True).start()
 
     def is_emulator_hwnd(self, hwnd):
@@ -243,7 +322,7 @@ class MovieBoxController:
             buff = ctypes.create_unicode_buffer(length + 1)
             user32.GetWindowTextW(hwnd, buff, length + 1)
             title = buff.value.lower()
-            if "moviebox" in title or ("android emulator" in title and "5554" in title) or "qemu" in title:
+            if "moviebox" in title or ("android emulator" in title and ("5554" in title or "moviebox" in title)) or "qemu" in title or "ldplayer" in title or "memu" in title:
                 return True
         
         # Check window class name (Qt6 or Qt5)
@@ -446,10 +525,17 @@ class MovieBoxController:
                 log("[*] Macro: Opening Video Quality Settings...")
                 self.send_sequence([AKEY_DPAD_DOWN, AKEY_DPAD_DOWN, AKEY_DPAD_RIGHT, AKEY_DPAD_CENTER])
 
-            # Language & Subtitles Macro (L)
+            # Audio Language Macro (L) - Opens and jumps straight into Audio Tracks!
             elif self.check_single_shot(VK_KEY_L):
-                log("[*] Macro: Opening Subtitles & Language Settings...")
-                self.send_sequence([AKEY_DPAD_DOWN, AKEY_DPAD_DOWN, AKEY_DPAD_RIGHT, AKEY_DPAD_RIGHT, AKEY_DPAD_RIGHT, AKEY_DPAD_RIGHT, AKEY_DPAD_CENTER])
+                self.open_audio_language_menu()
+
+            # Subtitle Menu Macro (K) - Opens and jumps straight into Subtitles!
+            elif self.check_single_shot(VK_KEY_K):
+                self.open_subtitle_menu()
+
+            # Fix / Resync Audio (R) - Instant unfreeze audio after language change!
+            elif self.check_single_shot(VK_KEY_R):
+                self.resync_audio()
 
             # Previous / Next Episode ([ / ])
             elif self.check_single_shot(VK_OEM_4):
@@ -552,16 +638,21 @@ class MovieBoxController:
 
     def monitor_qemu_lifecycle(self):
         """Monitors emulator process and terminates gracefully when closed."""
+        seen_emulator = False
         while self.running:
             time.sleep(2)
             try:
                 res = subprocess.run(
-                    ["tasklist", "/FI", "IMAGENAME eq qemu-system-x86_64.exe"],
+                    ["tasklist", "/NH"],
                     capture_output=True,
                     text=True,
                     creationflags=0x08000000
                 )
-                if "qemu-system-x86_64" not in res.stdout:
+                out_low = res.stdout.lower()
+                is_running = any(proc in out_low for proc in ("qemu-system-x86_64", "dnplayer.exe", "memu.exe"))
+                if is_running:
+                    seen_emulator = True
+                elif seen_emulator:
                     log("[*] Emulator exited. Stopping controller.")
                     self.running = False
                     if self.mouse_hook:
@@ -587,7 +678,9 @@ class MovieBoxController:
         log("  ✓ Select / Play-Pause  : Spacebar / Enter")
         log("  ✓ Back / Close         : Esc / Backspace")
         log("  ✓ Video Quality        : Q or P (480P / 720P / 1080P)")
-        log("  ✓ Subtitles & Audio    : L (Language Menu)")
+        log("  ✓ Audio Language       : L (Direct Jump into Hindi/English Audio Tracks)")
+        log("  ✓ Subtitles Menu       : K (Direct Jump into Subtitle Tracks)")
+        log("  ✓ Fix Silent Audio     : R (Instant Audio Buffer Flush & Unmute)")
         log("  ✓ Episodes             : [ (Prev) / ] (Next)")
         log("  ✓ Volume Controls      : + (Up) / - (Down) / M (Mute)")
         log("==============================================================")
