@@ -101,7 +101,15 @@ if %ERRORLEVEL% EQU 0 goto launch_app
 
 set "TARGET_AVD=MovieBoxTV_LowSpec"
 if not exist "%RUNTIME_DIR%\avd\MovieBoxTV_LowSpec.ini" (
-    if exist "%USERPROFILE%\.android\avd\MovieBoxTV_PC.ini" set "TARGET_AVD=MovieBoxTV_PC"
+    if exist "%USERPROFILE%\.android\avd\MovieBoxTV_PC.ini" (
+        set "TARGET_AVD=MovieBoxTV_PC"
+    ) else if exist "%EMU_EXE%" (
+        if exist "%SELF_DIR%\Setup_LowSpec_Emulator.ps1" (
+            echo [*] Finishing Android TV Virtual Device setup first...
+            powershell -NoProfile -ExecutionPolicy Bypass -File "%SELF_DIR%\Setup_LowSpec_Emulator.ps1" -KitDir "%SELF_DIR%" -RuntimeDir "%RUNTIME_DIR%" -Auto
+            exit /b 0
+        )
+    )
 )
 
 if exist "%EMU_EXE%" (

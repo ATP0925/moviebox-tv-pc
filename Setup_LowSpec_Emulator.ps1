@@ -124,7 +124,7 @@ if (-not $apkPath) {
 
 # Sync helper files into RuntimeDir if KitDir differs
 if ($KitDir -ne $RuntimeDir) {
-    foreach ($f in @("moviebox_controller.py", "Launch_MovieBoxTV_Emulator.bat", "Launch_MovieBoxTV_Silent.vbs", "Clear_MovieBox_History.bat", "Create_Desktop_Shortcuts.ps1", "moviebox.ico")) {
+    foreach ($f in @("moviebox_controller.py", "Launch_MovieBoxTV_Emulator.bat", "Launch_MovieBoxTV_Silent.vbs", "Clear_MovieBox_History.bat", "Update_MovieBoxTV.bat", "Create_Desktop_Shortcuts.ps1", "moviebox.ico")) {
         $src = Join-Path $KitDir $f
         if (Test-Path $src) { Copy-Item $src (Join-Path $RuntimeDir $f) -Force }
     }

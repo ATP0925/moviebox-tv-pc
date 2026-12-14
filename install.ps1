@@ -21,7 +21,6 @@ function Ensure-WritableInstallDir {
         return $InstallDir
     }
     $candidates = @()
-    # Prefer C:\MovieBoxTV if >= 8 GB free, otherwise check D:, E:, etc. fixed drives with >= 8 GB free
     foreach ($letter in @("C", "D", "E", "F")) {
         $drv = Get-PSDrive -Name $letter -ErrorAction SilentlyContinue
         if ($drv -and $drv.Free -ge 8GB) {
@@ -80,6 +79,7 @@ try {
         "Launch_MovieBoxTV_Emulator.bat",
         "Launch_MovieBoxTV_Silent.vbs",
         "Clear_MovieBox_History.bat",
+        "Update_MovieBoxTV.bat",
         "Create_Desktop_Shortcuts.ps1",
         "moviebox_controller.py",
         "moviebox.ico"
@@ -89,11 +89,16 @@ try {
         Download-RepoFile $f $targetDir
     }
 
-    Write-Host "[2/3] Configuring Built-In Android Emulator + MovieBox APK..." -ForegroundColor Cyan
+    # Create Desktop & Start Menu shortcuts immediately so icon always appears right away
+    $shortcutScript = Join-Path $targetDir "Create_Desktop_Shortcuts.ps1"
+    & $shortcutScript -AppDir $targetDir -Mode Emulator -DesktopDir $DesktopDir
+
+    Write-Host "[2/3] Configuring Built-In Android Emulator + Ad-Blocker + APK..." -ForegroundColor Cyan
     $setupScript = Join-Path $targetDir "Setup_LowSpec_Emulator.ps1"
     & $setupScript -KitDir $targetDir -RuntimeDir $targetDir -DesktopDir $DesktopDir -Auto -NoLaunch:$NoLaunch
 
-    Write-Host "[3/3] Setup complete! Desktop shortcut 'MovieBox TV' is ready." -ForegroundColor Green
+    & $shortcutScript -AppDir $targetDir -Mode Emulator -DesktopDir $DesktopDir
+    Write-Host "[3/3] Setup complete! Look for 'MovieBox TV' icon on Desktop & Start Menu." -ForegroundColor Green
     if (-not $NoLaunch) {
         Write-Host ""
         Start-Sleep -Seconds 3
