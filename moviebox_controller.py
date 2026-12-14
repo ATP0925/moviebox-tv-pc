@@ -25,6 +25,16 @@ from urllib.parse import urlsplit
 
 user32 = ctypes.windll.user32
 kernel32 = ctypes.windll.kernel32
+try:
+    user32.SetProcessDpiAwarenessContext(ctypes.c_void_p(-4))
+except Exception:
+    try:
+        ctypes.windll.shcore.SetProcessDpiAwareness(2)
+    except Exception:
+        try:
+            user32.SetProcessDPIAware()
+        except Exception:
+            pass
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 
@@ -148,6 +158,14 @@ class RECT(ctypes.Structure):
         ("bottom", ctypes.c_long)
     ]
 
+class MONITORINFO(ctypes.Structure):
+    _fields_ = [
+        ("cbSize", ctypes.c_ulong),
+        ("rcMonitor", RECT),
+        ("rcWork", RECT),
+        ("dwFlags", ctypes.c_ulong),
+    ]
+
 class MSLLHOOKSTRUCT(ctypes.Structure):
     _fields_ = [
         ("pt_x", ctypes.c_long),
@@ -174,6 +192,12 @@ user32.SetWindowPos.restype = wintypes.BOOL
 user32.SetWindowPos.argtypes = [wintypes.HWND, wintypes.HWND, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int, wintypes.UINT]
 user32.ShowWindow.restype = wintypes.BOOL
 user32.ShowWindow.argtypes = [wintypes.HWND, ctypes.c_int]
+user32.IsIconic.restype = wintypes.BOOL
+user32.IsIconic.argtypes = [wintypes.HWND]
+user32.MonitorFromWindow.restype = wintypes.HANDLE
+user32.MonitorFromWindow.argtypes = [wintypes.HWND, ctypes.c_ulong]
+user32.GetMonitorInfoW.restype = wintypes.BOOL
+user32.GetMonitorInfoW.argtypes = [wintypes.HANDLE, ctypes.POINTER(MONITORINFO)]
 user32.SetForegroundWindow.restype = wintypes.BOOL
 user32.SetForegroundWindow.argtypes = [wintypes.HWND]
 user32.WindowFromPoint.restype = wintypes.HWND
@@ -617,21 +641,43 @@ class MovieBoxController:
         self.toolbar_hwnds = toolbars
         return toolbars
 
-    def enter_fullscreen(self, hwnd=None):
+    def get_monitor_rect(self, hwnd):
+        if hwnd:
+            try:
+                hmon = user32.MonitorFromWindow(hwnd, 2)
+                if hmon:
+                    mi = MONITORINFO()
+                    mi.cbSize = ctypes.sizeof(MONITORINFO)
+                    if user32.GetMonitorInfoW(hmon, ctypes.byref(mi)):
+                        r = mi.rcMonitor
+                        mw = r.right - r.left
+                        mh = r.bottom - r.top
+                        if mw >= 640 and mh >= 480:
+                            return r.left, r.top, mw, mh
+            except Exception:
+                pass
+        return 0, 0, max(800, user32.GetSystemMetrics(0)), max(600, user32.GetSystemMetrics(1))
+
+    def enter_fullscreen(self, hwnd=None, focus=True):
         if not hwnd:
             hwnd = self.get_emulator_window()
         if not hwnd:
             return False
 
-        screen_w = user32.GetSystemMetrics(0)
-        screen_h = user32.GetSystemMetrics(1)
+        mon_x, mon_y, screen_w, screen_h = self.get_monitor_rect(hwnd)
         cur_style = user32.GetWindowLongW(hwnd, GWL_STYLE)
         rect = RECT()
         user32.GetWindowRect(hwnd, ctypes.byref(rect))
         cur_w = rect.right - rect.left
         cur_h = rect.bottom - rect.top
         is_borderless = (cur_style & WS_POPUP) and not (cur_style & WS_CAPTION)
-        if is_borderless and cur_w >= (screen_w - 4) and cur_h >= (screen_h - 4):
+        if (
+            is_borderless
+            and abs(rect.left - mon_x) <= 8
+            and abs(rect.top - mon_y) <= 8
+            and abs(cur_w - screen_w) <= 8
+            and abs(cur_h - screen_h) <= 8
+        ):
             self.fullscreen = True
             return True
 
@@ -647,12 +693,15 @@ class MovieBoxController:
             new_style = cur_style & ~(WS_CAPTION | WS_THICKFRAME | WS_MINIMIZEBOX | WS_MAXIMIZEBOX | WS_SYSMENU)
             new_style |= WS_POPUP | WS_VISIBLE
             user32.SetWindowLongW(hwnd, GWL_STYLE, new_style)
-        user32.ShowWindow(hwnd, SW_RESTORE)
-        user32.SetWindowPos(hwnd, HWND_TOP, 0, 0, screen_w, screen_h, SWP_FRAMECHANGED | SWP_SHOWWINDOW)
-        user32.SetForegroundWindow(hwnd)
+        if user32.IsIconic(hwnd):
+            user32.ShowWindow(hwnd, SW_RESTORE)
+        flags = SWP_FRAMECHANGED | SWP_SHOWWINDOW | (0 if focus else 0x0010)
+        user32.SetWindowPos(hwnd, HWND_TOP, mon_x, mon_y, screen_w, screen_h, flags)
+        if focus:
+            user32.SetForegroundWindow(hwnd)
         time.sleep(0.15)
         user32.GetWindowRect(hwnd, ctypes.byref(rect))
-        log(f"[+] Fullscreen ACTIVATED ({rect.right - rect.left}x{rect.bottom - rect.top} on {screen_w}x{screen_h} PC Screen).")
+        log(f"[+] Fullscreen ACTIVATED ({rect.right - rect.left}x{rect.bottom - rect.top} on {screen_w}x{screen_h} Physical Screen).")
         self.fullscreen = True
         return True
 
@@ -662,14 +711,18 @@ class MovieBoxController:
         if not hwnd:
             return
         self.find_toolbars()
+        mon_x, mon_y, mon_w, mon_h = self.get_monitor_rect(hwnd)
         cur_style = user32.GetWindowLongW(hwnd, GWL_STYLE)
         restored_style = (cur_style & ~WS_POPUP) | WS_CAPTION | WS_THICKFRAME | WS_MINIMIZEBOX | WS_MAXIMIZEBOX | WS_SYSMENU | WS_VISIBLE
         user32.SetWindowLongW(hwnd, GWL_STYLE, restored_style)
-        user32.ShowWindow(hwnd, SW_RESTORE)
-        w = self.saved_rect.right - self.saved_rect.left if self.saved_rect else 1280
-        h = self.saved_rect.bottom - self.saved_rect.top if self.saved_rect else 720
-        x = self.saved_rect.left if self.saved_rect else 100
-        y = self.saved_rect.top if self.saved_rect else 60
+        if user32.IsIconic(hwnd):
+            user32.ShowWindow(hwnd, SW_RESTORE)
+        max_w = max(800, int(mon_w * 0.85))
+        max_h = max(500, int(mon_h * 0.85))
+        w = min(self.saved_rect.right - self.saved_rect.left, max_w) if self.saved_rect else max_w
+        h = min(self.saved_rect.bottom - self.saved_rect.top, max_h) if self.saved_rect else max_h
+        x = mon_x + max(0, (mon_w - w) // 2)
+        y = mon_y + max(0, (mon_h - h) // 2)
         user32.SetWindowPos(hwnd, HWND_TOP, x, y, w, h, SWP_FRAMECHANGED | SWP_SHOWWINDOW)
         for tb in self.toolbar_hwnds:
             user32.ShowWindow(tb, SW_SHOW)
@@ -881,9 +934,18 @@ class MovieBoxController:
         pkgs = self._adb_quick(["shell", "pm", "list", "packages", "com.community"])
         target_pkg = "com.community.mbox.tv" if "com.community.mbox.tv" in pkgs else ("com.community.oneroom" if "com.community.oneroom" in pkgs else "")
         if not target_pkg:
-            return False
+            apk_candidates = [os.path.join(BASE_DIR, "MovieBox.apk"), r"C:\MovieBoxTV\MovieBox.apk"]
+            apk_path = next((p for p in apk_candidates if os.path.isfile(p) and os.path.getsize(p) > 50_000_000), "")
+            if apk_path:
+                log("[*] Watchdog detected missing MovieBox APK; installing automatically...")
+                self._adb_quick(["shell", "settings put global verifier_verify_adb_installs 0; settings put global package_verifier_enable 0"])
+                self._adb_quick(["install", "-r", "-g", apk_path], timeout=90)
+                pkgs = self._adb_quick(["shell", "pm", "list", "packages", "com.community"])
+                target_pkg = "com.community.oneroom" if "com.community.oneroom" in pkgs else ("com.community.mbox.tv" if "com.community.mbox.tv" in pkgs else "")
+            if not target_pkg:
+                return False
         self._lock_landscape()
-        self._adb_quick(["shell", "cmd media_session volume --stream 3 --set 15; settings put system volume_music_speaker 15"])
+        self._adb_quick(["shell", "settings put global heads_up_notifications_enabled 0; settings put global zen_mode 2; settings put global adb_notify 0; cmd media_session volume --stream 3 --set 15; settings put system volume_music_speaker 15"])
         if target_pkg == "com.community.oneroom":
             self._adb_quick(["shell", "am", "start", "-W", "-n", "com.community.oneroom/com.community.oneroom.c.a"], timeout=8)
         else:
@@ -957,11 +1019,11 @@ class MovieBoxController:
                 launcher_streak = 0
                 continue
 
-            # Keep fullscreen locked if Qt Emulator resets its geometry on display reconfig
+            # Keep fullscreen locked cleanly if Qt Emulator resets its geometry
             if self.fullscreen:
                 hwnd = self.get_emulator_window()
                 if hwnd:
-                    self.enter_fullscreen(hwnd)
+                    self.enter_fullscreen(hwnd, focus=False)
 
             last_ss_pid = ss_pid
             in_moviebox = ("com.community.oneroom" in win_out) or ("com.community.mbox.tv" in win_out)

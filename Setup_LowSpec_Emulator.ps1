@@ -14,8 +14,8 @@ function Write-Step($msg) { Write-Host "[*] $msg" -ForegroundColor Cyan }
 function Write-Ok($msg)   { Write-Host "[+] $msg" -ForegroundColor Green }
 function Write-Warn($msg) { Write-Host "[!] $msg" -ForegroundColor Yellow }
 
-function Download-FileSafe($Url, $OutFile) {
-    if ((Test-Path $OutFile) -and ((Get-Item $OutFile).Length -gt 10240)) {
+function Download-FileSafe($Url, $OutFile, [int64]$MinBytes = 10240) {
+    if ((Test-Path $OutFile) -and ((Get-Item $OutFile).Length -ge $MinBytes)) {
         Write-Ok "Already ready: $(Split-Path $OutFile -Leaf)"
         return
     }
@@ -25,13 +25,13 @@ function Download-FileSafe($Url, $OutFile) {
     $curlExe = "$env:SystemRoot\System32\curl.exe"
     if (Test-Path $curlExe) {
         & $curlExe -fL --retry 2 --connect-timeout 25 "$Url" -o "$partFile"
-        if ($LASTEXITCODE -eq 0 -and (Test-Path $partFile) -and ((Get-Item $partFile).Length -gt 10240)) {
+        if ($LASTEXITCODE -eq 0 -and (Test-Path $partFile) -and ((Get-Item $partFile).Length -ge $MinBytes)) {
             Move-Item $partFile $OutFile -Force
             return
         }
         Write-Warn "Retrying download..."
         & $curlExe -fLk --retry 2 --connect-timeout 25 "$Url" -o "$partFile"
-        if ($LASTEXITCODE -eq 0 -and (Test-Path $partFile) -and ((Get-Item $partFile).Length -gt 10240)) {
+        if ($LASTEXITCODE -eq 0 -and (Test-Path $partFile) -and ((Get-Item $partFile).Length -ge $MinBytes)) {
             Move-Item $partFile $OutFile -Force
             return
         }
@@ -40,7 +40,7 @@ function Download-FileSafe($Url, $OutFile) {
         [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12 -bor 3072
         $wc = New-Object System.Net.WebClient
         $wc.DownloadFile($Url, $partFile)
-        if ((Test-Path $partFile) -and ((Get-Item $partFile).Length -gt 10240)) {
+        if ((Test-Path $partFile) -and ((Get-Item $partFile).Length -ge $MinBytes)) {
             Move-Item $partFile $OutFile -Force
             return
         }
@@ -59,26 +59,63 @@ function Expand-ZipFast($ZipPath, $DestDir) {
     Expand-Archive -Path $ZipPath -DestinationPath $DestDir -Force
 }
 
+$ExpectedApkSha = "D83B4A9D648DBB6AAB815EF0C6E3D4EDD7DE014D8816937334BC14BD55FA4D3D"
+
+function Test-ValidMovieBoxApk($Path) {
+    if (-not $Path -or -not (Test-Path $Path)) { return $false }
+    $it = Get-Item $Path -ErrorAction SilentlyContinue
+    if (-not $it -or $it.Length -lt 50000000) { return $false }
+    try {
+        $fs = [System.IO.File]::OpenRead($Path)
+        $b1 = $fs.ReadByte(); $b2 = $fs.ReadByte()
+        $fs.Close()
+        if ($b1 -ne 0x50 -or $b2 -ne 0x4B) { return $false }
+        $hash = (Get-FileHash -Path $Path -Algorithm SHA256).Hash
+        return ($hash -eq $ExpectedApkSha)
+    } catch { return $false }
+}
+
 function Find-MovieBoxApk {
     $searchDirs = @(
-        $KitDir,
         $RuntimeDir,
+        $KitDir,
         (Split-Path $KitDir -Parent),
         [Environment]::GetFolderPath("Desktop"),
         (Join-Path $env:USERPROFILE "Downloads")
     ) | Where-Object { $_ -and (Test-Path $_) } | Select-Object -Unique
 
-    $patterns = @("*MovieBoxTV*.apk", "*MovieBox*.apk", "*.apk")
+    $patterns = @("MovieBox.apk", "*MovieBoxTV*.apk", "*MovieBox*.apk", "*.apk")
     foreach ($dir in $searchDirs) {
         foreach ($pat in $patterns) {
-            $match = Get-ChildItem -Path $dir -Filter $pat -File -ErrorAction SilentlyContinue |
-                     Where-Object { $_.Length -gt 5000000 } |
-                     Sort-Object LastWriteTime -Descending |
-                     Select-Object -First 1
-            if ($match) { return $match.FullName }
+            $matches = Get-ChildItem -Path $dir -Filter $pat -File -ErrorAction SilentlyContinue |
+                       Where-Object { $_.Length -ge 50000000 } |
+                       Sort-Object LastWriteTime -Descending
+            foreach ($m in $matches) {
+                if (Test-ValidMovieBoxApk $m.FullName) { return $m.FullName }
+            }
         }
     }
     return $null
+}
+
+function Get-PhysicalScreenSize {
+    try {
+        $t = ("Win32.DpiScreenHelper" -as [type])
+        if (-not $t) {
+            $sig = '[DllImport("user32.dll")] public static extern bool SetProcessDPIAware(); [DllImport("user32.dll")] public static extern int GetSystemMetrics(int nIndex);'
+            $t = Add-Type -MemberDefinition $sig -Name "DpiScreenHelper" -Namespace "Win32" -PassThru -ErrorAction SilentlyContinue
+        }
+        if ($t) {
+            $t::SetProcessDPIAware() | Out-Null
+            return @{ W = $t::GetSystemMetrics(0); H = $t::GetSystemMetrics(1) }
+        }
+    } catch {}
+    try {
+        Add-Type -AssemblyName System.Windows.Forms
+        $b = [System.Windows.Forms.Screen]::PrimaryScreen.Bounds
+        return @{ W = $b.Width; H = $b.Height }
+    } catch {}
+    return @{ W = 1280; H = 720 }
 }
 
 function Set-AvdConfigKeys($CfgPath, $Updates) {
@@ -105,17 +142,22 @@ $freeGB = [math]::Round((Get-PSDrive $driveLetter).Free / 1GB, 1)
 
 Write-Host "    RAM: $ramGB GB | CPU Threads: $cores | Free Disk (${driveLetter}:): $freeGB GB | WMI Virtualization: $vtxReady (will verify via AEHD/emulator-check)"
 
-# 2. Locate or download MovieBox APK
+# 2. Locate or download exact Official Green MovieBox APK (v4.0.04.1119.03)
 $apkPath = Find-MovieBoxApk
 $localApkCopy = Join-Path $RuntimeDir "MovieBox.apk"
 New-Item -ItemType Directory -Force -Path $RuntimeDir | Out-Null
 
 if (-not $apkPath) {
+    if (Test-Path $localApkCopy) { Remove-Item $localApkCopy -Force -ErrorAction SilentlyContinue }
     $apkUrl = "https://movieboxdl.in/files/MovieBox_v4.0.04.1119.03.apk"
-    Download-FileSafe $apkUrl $localApkCopy
+    Download-FileSafe $apkUrl $localApkCopy 50000000
+    if (-not (Test-ValidMovieBoxApk $localApkCopy)) {
+        Remove-Item $localApkCopy -Force -ErrorAction SilentlyContinue
+        throw "Downloaded MovieBox APK failed verification. Check internet connection and retry."
+    }
     $apkPath = $localApkCopy
 } else {
-    Write-Ok "Found APK: $apkPath"
+    Write-Ok "Verified Genuine MovieBox APK: $apkPath"
     if ($apkPath -ne $localApkCopy) {
         Copy-Item $apkPath $localApkCopy -Force
         $apkPath = $localApkCopy
@@ -338,13 +380,17 @@ if (-not (Test-Path $avdIni)) {
     Write-Ok "AVD 'MovieBoxTV_LowSpec' already exists; preserving app data & applying tuning..."
 }
 
-if ($ramGB -le 5.5) {
-    $avdRam = 1536; $avdCores = 2; $avdHeap = 256; $avdW = 1280; $avdH = 720; $avdDpi = 160
-} elseif ($ramGB -le 10.5) {
-    $avdRam = 2048; $avdCores = [math]::Min(2, $cores); $avdHeap = 384; $avdW = 1280; $avdH = 720; $avdDpi = 160
+$phys = Get-PhysicalScreenSize
+$physW = [int]$phys.W; $physH = [int]$phys.H
+Write-Ok "Detected physical screen: ${physW}x${physH} | Host RAM: $ramGB GB"
+if ($ramGB -le 10.5 -or $physW -lt 1600 -or $physH -lt 900) {
+    $avdRam = 1536; $avdCores = [math]::Min(2, $cores); $avdHeap = 256; $avdW = 1280; $avdH = 720; $avdDpi = 160
 } else {
-    $avdRam = 4096; $avdCores = [math]::Min(4, $cores); $avdHeap = 512; $avdW = 1920; $avdH = 1080; $avdDpi = 240
+    $avdRam = 3072; $avdCores = [math]::Min(4, $cores); $avdHeap = 512; $avdW = 1920; $avdH = 1080; $avdDpi = 240
 }
+
+$emuUserIni = Join-Path $RuntimeDir "avd\MovieBoxTV_LowSpec.avd\emulator-user.ini"
+Set-Content -Path $emuUserIni -Value @("window.x = 0", "window.y = 0", "window.scale = -1.000000", "resizable.config.id = -1", "posture = 0") -Encoding ASCII
 
 $cfgPath = Join-Path $RuntimeDir "avd\MovieBoxTV_LowSpec.avd\config.ini"
 $overrides = @{
@@ -461,11 +507,11 @@ Write-Step "Booting Android runtime to install MovieBox APK (~45-90s first boot)
 $emuExe = Join-Path $RuntimeDir "emulator\emulator.exe"
 $bootSuccess = $false
 $usedGpuMode = "auto"
-foreach ($gpuMode in @("auto", "host", "swiftshader_indirect")) {
+foreach ($gpuMode in @("auto", "host", "swangle", "swiftshader_indirect")) {
     if ($gpuMode -ne "auto") {
         Write-Warn "Trying GPU mode '$gpuMode'..."
     }
-    $emuArgs = "-avd MovieBoxTV_LowSpec -gpu $gpuMode -dns-server 94.140.14.14,94.140.15.15 -no-snapshot -no-boot-anim -no-metrics"
+    $emuArgs = "-avd MovieBoxTV_LowSpec -gpu $gpuMode -dns-server 94.140.14.14,94.140.15.15 -no-snapshot -no-boot-anim -no-metrics -no-passive-gps"
     if ($proxyReady) { $emuArgs += " -http-proxy http://127.0.0.1:18765" }
     $emuProc = Start-Process $emuExe -ArgumentList $emuArgs -PassThru
     for ($i = 0; $i -lt 90; $i++) {
@@ -492,28 +538,49 @@ if (-not $bootSuccess) {
     throw "Android Emulator did not finish booting on first run. Restart PC once and double-click 'MovieBox TV' on Desktop."
 }
 
-Write-Step "Waiting for Android package & window services to settle..."
-for ($w = 0; $w -lt 20; $w++) {
+Write-Step "Waiting for Android package, storage & window services to settle..."
+for ($w = 0; $w -lt 30; $w++) {
     $pkgSvc = (& $adbExe shell service check package 2>$null) -join ""
     $winSvc = (& $adbExe shell service check window 2>$null) -join ""
-    if (($pkgSvc -match "found") -and ($winSvc -match "found")) { break }
+    $sdTest = (& $adbExe shell ls /sdcard 2>$null)
+    if (($pkgSvc -match "found") -and ($winSvc -match "found") -and ($LASTEXITCODE -eq 0)) { break }
     Start-Sleep -Seconds 1
 }
 
-Write-Step "Installing MovieBox APK, Ad-Block DNS, popunder guard & landscape lock..."
-& $adbExe install -r "$apkPath"
+Write-Step "Installing MovieBox APK, Ad-Block DNS, silencing all notifications & locking screen..."
+& $adbExe shell settings put global verifier_verify_adb_installs 0 2>$null | Out-Null
+& $adbExe shell settings put global package_verifier_enable 0 2>$null | Out-Null
+& $adbExe install -r -g "$apkPath"
 if ($LASTEXITCODE -ne 0) {
-    throw "APK install failed for $apkPath"
+    Start-Sleep -Seconds 3
+    & $adbExe install -r -g "$apkPath"
+    if ($LASTEXITCODE -ne 0) {
+        throw "APK install failed for $apkPath"
+    }
 }
 $enabledPkgs = (& $adbExe shell pm list packages -e 2>$null) -join "`n"
 $didDisable = $false
-foreach ($bloatPkg in @("com.android.chrome", "org.chromium.webview_shell", "com.google.android.gms", "com.android.vending", "com.google.android.googlequicksearchbox")) {
+$bloatList = @(
+    "com.android.chrome", "org.chromium.webview_shell",
+    "com.google.android.gms", "com.android.vending", "com.google.android.googlequicksearchbox",
+    "com.google.android.youtube", "com.google.android.apps.maps", "com.google.android.gm",
+    "com.google.android.apps.photos", "com.google.android.apps.docs", "com.google.android.videos",
+    "com.google.android.music", "com.google.android.apps.tachyon", "com.google.android.apps.wellbeing",
+    "com.google.android.apps.messaging", "com.android.dialer", "com.google.android.calendar",
+    "com.google.android.contacts", "com.google.android.setupwizard"
+)
+foreach ($bloatPkg in $bloatList) {
     if ($enabledPkgs -match [regex]::Escape($bloatPkg)) {
         & $adbExe shell pm disable-user --user 0 $bloatPkg 2>$null | Out-Null
         $didDisable = $true
     }
 }
 if ($didDisable) { & $adbExe shell sync 2>$null | Out-Null }
+& $adbExe shell settings put global heads_up_notifications_enabled 0 2>$null | Out-Null
+& $adbExe shell settings put global zen_mode 2 2>$null | Out-Null
+& $adbExe shell settings put global adb_notify 0 2>$null | Out-Null
+& $adbExe shell settings put secure show_ime_with_hard_keyboard 0 2>$null | Out-Null
+& $adbExe shell cmd notification set_dnd on 2>$null | Out-Null
 & $adbExe shell settings delete global http_proxy 2>$null | Out-Null
 $dotOpen = $false
 try {

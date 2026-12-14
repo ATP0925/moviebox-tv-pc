@@ -4,6 +4,41 @@ param(
 
 $ErrorActionPreference = "Continue"
 $SelfDir = $PSScriptRoot.TrimEnd("\")
+$LauncherLog = Join-Path $SelfDir "launcher.log"
+function Write-LaunchLog($Msg) {
+    try { Add-Content -Path $LauncherLog -Value ("[" + (Get-Date -Format "yyyy-MM-dd HH:mm:ss") + "] " + $Msg) -Encoding UTF8 } catch {}
+}
+
+function Get-PhysicalScreenSize {
+    try {
+        $t = ("Win32.DpiLaunchScreen" -as [type])
+        if (-not $t) {
+            $sig = '[DllImport("user32.dll")] public static extern bool SetProcessDPIAware(); [DllImport("user32.dll")] public static extern int GetSystemMetrics(int nIndex);'
+            $t = Add-Type -MemberDefinition $sig -Name "DpiLaunchScreen" -Namespace "Win32" -PassThru -ErrorAction SilentlyContinue
+        }
+        if ($t) {
+            $t::SetProcessDPIAware() | Out-Null
+            return @{ W = $t::GetSystemMetrics(0); H = $t::GetSystemMetrics(1) }
+        }
+    } catch {}
+    return @{ W = 1280; H = 720 }
+}
+
+$ExpectedApkSha = "D83B4A9D648DBB6AAB815EF0C6E3D4EDD7DE014D8816937334BC14BD55FA4D3D"
+
+function Test-ValidMovieBoxApk($Path) {
+    if (-not $Path -or -not (Test-Path $Path)) { return $false }
+    $it = Get-Item $Path -ErrorAction SilentlyContinue
+    if (-not $it -or $it.Length -lt 50000000) { return $false }
+    try {
+        $fs = [System.IO.File]::OpenRead($Path)
+        $b1 = $fs.ReadByte(); $b2 = $fs.ReadByte()
+        $fs.Close()
+        if ($b1 -ne 0x50 -or $b2 -ne 0x4B) { return $false }
+        $hash = (Get-FileHash -Path $Path -Algorithm SHA256).Hash
+        return ($hash -eq $ExpectedApkSha)
+    } catch { return $false }
+}
 
 function Show-UserError($Title, $Msg) {
     Write-Host "[!] $Title : $Msg" -ForegroundColor Red
@@ -199,20 +234,42 @@ if (-not $alreadyRunning) {
             }
         }
 
+        # Adapt AVD display & RAM cleanly to current PC screen & RAM so it fits any screen without glitching
+        $cfgPath = Join-Path $RuntimeDir "avd\$TargetAvd.avd\config.ini"
+        $emuUserIni = Join-Path $RuntimeDir "avd\$TargetAvd.avd\emulator-user.ini"
+        $phys = Get-PhysicalScreenSize
+        $csInfo = Get-CimInstance Win32_ComputerSystem -ErrorAction SilentlyContinue
+        $hostRamGB = if ($csInfo) { [math]::Round($csInfo.TotalPhysicalMemory / 1GB, 1) } else { 8 }
+        if (Test-Path $cfgPath) {
+            $rawCfg0 = Get-Content $cfgPath -Raw -ErrorAction SilentlyContinue
+            if ($rawCfg0) {
+                $wantW = if ($hostRamGB -le 10.5 -or $phys.W -lt 1600 -or $phys.H -lt 900) { 1280 } else { 1920 }
+                $wantH = if ($wantW -eq 1280) { 720 } else { 1080 }
+                $wantDpi = if ($wantW -eq 1280) { 160 } else { 240 }
+                $wantRam = if ($hostRamGB -le 10.5) { 1536 } else { 3072 }
+                $upd = $rawCfg0 -replace "hw\.lcd\.width=[^\r\n]+", "hw.lcd.width=$wantW" `
+                                -replace "hw\.lcd\.height=[^\r\n]+", "hw.lcd.height=$wantH" `
+                                -replace "hw\.lcd\.density=[^\r\n]+", "hw.lcd.density=$wantDpi" `
+                                -replace "skin\.name=[^\r\n]+", "skin.name=${wantW}x${wantH}" `
+                                -replace "hw\.ramSize=[^\r\n]+", "hw.ramSize=$wantRam"
+                if ($upd -ne $rawCfg0) { Set-Content $cfgPath -Value $upd -Encoding ASCII }
+            }
+        }
+        Set-Content -Path $emuUserIni -Value @("window.x = 0", "window.y = 0", "window.scale = -1.000000", "resizable.config.id = -1", "posture = 0") -Encoding ASCII
+
         $emuOutLog = Join-Path $RuntimeDir "emulator_launch_out.log"
         $emuErrLog = Join-Path $RuntimeDir "emulator_launch.log"
         Write-Host "[*] Launching Android TV Emulator ($TargetAvd)..." -ForegroundColor Cyan
 
-        # Always prefer hardware/auto GPU first (prevents black screens in packed apps); fallback to swiftshader only on early exit
-        $cfgPath = Join-Path $RuntimeDir "avd\$TargetAvd.avd\config.ini"
-        $gpuTryList = @("auto", "host", "swiftshader_indirect")
+        # Always prefer hardware/auto GPU first (prevents black screens in packed apps); fallback cleanly on early exit
+        $gpuTryList = @("auto", "host", "swangle", "swiftshader_indirect")
         $launchedOk = $false
         $usedGpu = "auto"
         foreach ($gpuOverride in $gpuTryList) {
             if ($gpuOverride -eq "swiftshader_indirect") {
                 Write-Host "[!] Retrying with software GPU fallback ($gpuOverride)..." -ForegroundColor Yellow
             }
-            $argList = @("-avd", $TargetAvd, "-gpu", $gpuOverride, "-dns-server", "94.140.14.14,94.140.15.15", "-no-snapshot", "-no-boot-anim", "-no-metrics") + $ProxyArgs
+            $argList = @("-avd", $TargetAvd, "-gpu", $gpuOverride, "-dns-server", "94.140.14.14,94.140.15.15", "-no-snapshot", "-no-boot-anim", "-no-metrics", "-no-passive-gps") + $ProxyArgs
             $emuProc = Start-Process $EmuExe -ArgumentList $argList -RedirectStandardOutput $emuOutLog -RedirectStandardError $emuErrLog -PassThru
             Start-Sleep -Seconds 5
             if (-not $emuProc.HasExited) {
@@ -256,38 +313,74 @@ if (-not $alreadyRunning) {
         exit 1
     }
 
-    # 5b. Wait for Android PackageManager & WindowManager to settle before installing/locking orientation
-    for ($w = 0; $w -lt 20; $w++) {
+    # 5b. Wait for Android PackageManager, Storage & WindowManager to settle before installing/locking orientation
+    for ($w = 0; $w -lt 30; $w++) {
         $pkgSvc = (& $AdbExe shell service check package 2>$null) -join ""
         $winSvc = (& $AdbExe shell service check window 2>$null) -join ""
-        if (($pkgSvc -match "found") -and ($winSvc -match "found")) { break }
+        $sdTest = (& $AdbExe shell ls /sdcard 2>$null)
+        if (($pkgSvc -match "found") -and ($winSvc -match "found") -and ($LASTEXITCODE -eq 0)) { break }
         Start-Sleep -Seconds 1
     }
 
-    # 6. Auto-resume APK install if missing
+    # 6. Auto-resume / verify genuine Green MovieBox APK (D83B4A9D...)
+    & $AdbExe shell settings put global verifier_verify_adb_installs 0 2>$null | Out-Null
+    & $AdbExe shell settings put global package_verifier_enable 0 2>$null | Out-Null
     $pkgs = (& $AdbExe shell pm list packages com.community 2>$null) -join "`n"
-    if ($pkgs -notmatch "com\.community") {
-        $apkCand = @((Join-Path $RuntimeDir "MovieBox.apk"), (Join-Path $SelfDir "MovieBox.apk")) | Where-Object { Test-Path $_ } | Select-Object -First 1
+    if ($pkgs -notmatch "com\.community\.oneroom") {
+        $apkCand = @((Join-Path $RuntimeDir "MovieBox.apk"), (Join-Path $SelfDir "MovieBox.apk")) | Where-Object { Test-ValidMovieBoxApk $_ } | Select-Object -First 1
+        if (-not $apkCand) {
+            $apkDest = Join-Path $RuntimeDir "MovieBox.apk"
+            Write-Host "[*] Downloading Genuine MovieBox APK (~68 MB)..." -ForegroundColor Cyan
+            Write-LaunchLog "Downloading MovieBox.apk to $apkDest"
+            & "$env:SystemRoot\System32\curl.exe" -fL --retry 2 --connect-timeout 25 "https://movieboxdl.in/files/MovieBox_v4.0.04.1119.03.apk" -o "$apkDest.part" 2>$null
+            if ($LASTEXITCODE -ne 0) {
+                & "$env:SystemRoot\System32\curl.exe" -fLk --retry 2 --connect-timeout 25 "https://movieboxdl.in/files/MovieBox_v4.0.04.1119.03.apk" -o "$apkDest.part" 2>$null
+            }
+            if ((Test-Path "$apkDest.part") -and ((Get-Item "$apkDest.part").Length -ge 50000000)) {
+                Move-Item "$apkDest.part" $apkDest -Force
+                $apkCand = $apkDest
+            }
+        }
         if ($apkCand) {
             Write-Host "[*] Installing MovieBox APK..." -ForegroundColor Cyan
-            & $AdbExe install -r "$apkCand" | Out-Null
-            if ($LASTEXITCODE -ne 0) {
-                Start-Sleep -Seconds 3
-                & $AdbExe install -r "$apkCand" | Out-Null
+            for ($instTry = 1; $instTry -le 3; $instTry++) {
+                $instOut = (& $AdbExe install -r -g "$apkCand" 2>&1) -join "`n"
+                Write-LaunchLog "adb install attempt $instTry : $instOut"
+                if ($LASTEXITCODE -eq 0 -or $instOut -match "Success") { break }
+                Start-Sleep -Seconds 4
+            }
+            $pkgs = (& $AdbExe shell pm list packages com.community 2>$null) -join "`n"
+            if ($pkgs -notmatch "com\.community\.oneroom") {
+                Show-UserError "MovieBox TV APK Error" "Failed to install MovieBox APK inside emulator.`n`n$instOut"
+                exit 1
             }
         }
     }
 
-    # 7. Apply AdGuard Private DNS + disable popunder browser & crashing GMS/PlayStore bloat once if enabled + max volume
+    # 7. Apply AdGuard Private DNS + disable popunder browser & crashing/noisy bloat once if enabled + silence notifications + max volume
     $enabledPkgs = (& $AdbExe shell pm list packages -e 2>$null) -join "`n"
     $didDisable = $false
-    foreach ($bloatPkg in @("com.android.chrome", "org.chromium.webview_shell", "com.google.android.gms", "com.android.vending", "com.google.android.googlequicksearchbox")) {
+    $bloatList = @(
+        "com.android.chrome", "org.chromium.webview_shell",
+        "com.google.android.gms", "com.android.vending", "com.google.android.googlequicksearchbox",
+        "com.google.android.youtube", "com.google.android.apps.maps", "com.google.android.gm",
+        "com.google.android.apps.photos", "com.google.android.apps.docs", "com.google.android.videos",
+        "com.google.android.music", "com.google.android.apps.tachyon", "com.google.android.apps.wellbeing",
+        "com.google.android.apps.messaging", "com.android.dialer", "com.google.android.calendar",
+        "com.google.android.contacts", "com.google.android.setupwizard"
+    )
+    foreach ($bloatPkg in $bloatList) {
         if ($enabledPkgs -match [regex]::Escape($bloatPkg)) {
             & $AdbExe shell pm disable-user --user 0 $bloatPkg 2>$null | Out-Null
             $didDisable = $true
         }
     }
     if ($didDisable) { & $AdbExe shell sync 2>$null | Out-Null }
+    & $AdbExe shell settings put global heads_up_notifications_enabled 0 2>$null | Out-Null
+    & $AdbExe shell settings put global zen_mode 2 2>$null | Out-Null
+    & $AdbExe shell settings put global adb_notify 0 2>$null | Out-Null
+    & $AdbExe shell settings put secure show_ime_with_hard_keyboard 0 2>$null | Out-Null
+    & $AdbExe shell cmd notification set_dnd on 2>$null | Out-Null
     & $AdbExe shell settings delete global http_proxy 2>$null | Out-Null
     if (Test-PortOpen "dns.adguard-dns.com" 853 1500) {
         & $AdbExe shell settings put global private_dns_mode hostname 2>$null | Out-Null
