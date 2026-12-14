@@ -162,6 +162,8 @@ if ($foundThirdParty) {
         & $adb install -r "$apkPath"
         if ($LASTEXITCODE -ne 0) { throw "Failed to install APK into $($foundThirdParty.Name)" }
         & $adb shell cmd media_session volume --stream 3 --set 15 2>$null | Out-Null
+        & $adb shell settings put global private_dns_mode hostname 2>$null | Out-Null
+        & $adb shell settings put global private_dns_specifier dns.adguard-dns.com 2>$null | Out-Null
         $pkgs = & $adb shell pm list packages com.community 2>$null
         $targetPkg = if ($pkgs -match "com\.community\.mbox\.tv") { "com.community.mbox.tv" } else { "com.community.oneroom" }
         & (Join-Path $RuntimeDir "Create_Desktop_Shortcuts.ps1") -AppDir $RuntimeDir -Mode Emulator -DesktopDir $DesktopDir
@@ -315,8 +317,13 @@ if ($needVcRedist -or $needAehd) {
 }
 
 # 10. Create & Tune Low-Spec AVD BEFORE acceleration verification so shortcut works cleanly
-Write-Step "Creating Low-Spec tuned AVD 'MovieBoxTV_LowSpec'..."
-"no" | & $avdManager create avd -n "MovieBoxTV_LowSpec" -k "system-images;android-30;google_apis_playstore;x86_64" -d "pixel_5" --force
+$avdIni = Join-Path $env:ANDROID_AVD_HOME "MovieBoxTV_LowSpec.ini"
+if (-not (Test-Path $avdIni)) {
+    Write-Step "Creating Low-Spec tuned AVD 'MovieBoxTV_LowSpec'..."
+    "no" | & $avdManager create avd -n "MovieBoxTV_LowSpec" -k "system-images;android-30;google_apis_playstore;x86_64" -d "pixel_5" --force
+} else {
+    Write-Ok "AVD 'MovieBoxTV_LowSpec' already exists; preserving app data & applying tuning..."
+}
 
 if ($ramGB -le 5.5) {
     $avdRam = 1536; $avdCores = 2; $avdHeap = 256; $avdW = 1280; $avdH = 720; $avdDpi = 160
@@ -404,7 +411,24 @@ if (Test-Path $emuCheck) {
     Write-Ok "Hardware acceleration verified usable."
 }
 
-# 11. First Boot with Auto-Fallback GPU (-gpu auto -> swiftshader_indirect for weak GPUs)
+# 11. First Boot with Ad-Block Proxy + AdGuard DNS + Auto-Fallback GPU (-gpu auto -> swiftshader_indirect)
+$ctrlPy = Join-Path $RuntimeDir "moviebox_controller.py"
+$env:MOVIEBOX_ADB = $adbExe
+$proxyReady = $false
+if ((Test-Path $pyExe) -and (Test-Path $ctrlPy)) {
+    Write-Step "Starting Ad-Blocker Proxy & Smart Controller..."
+    Start-Process $pyExe -ArgumentList "`"$ctrlPy`"" -WorkingDirectory $RuntimeDir
+    for ($p = 0; $p -lt 15; $p++) {
+        Start-Sleep -Milliseconds 200
+        try {
+            $tc = New-Object Net.Sockets.TcpClient("127.0.0.1", 18765)
+            $tc.Close()
+            $proxyReady = $true
+            break
+        } catch {}
+    }
+}
+
 Write-Step "Booting Android runtime to install MovieBox APK (~45-90s first boot)..."
 $emuExe = Join-Path $RuntimeDir "emulator\emulator.exe"
 $bootSuccess = $false
@@ -413,7 +437,9 @@ foreach ($gpuMode in @("auto", "swiftshader_indirect")) {
         Write-Warn "GPU mode 'auto' failed on this PC - switching to compatible software renderer (swiftshader_indirect)..."
         Set-AvdConfigKeys $cfgPath @{ "hw.gpu.mode" = "swiftshader_indirect" }
     }
-    $emuProc = Start-Process $emuExe -ArgumentList "-avd MovieBoxTV_LowSpec -gpu $gpuMode -no-snapshot -no-boot-anim -no-metrics" -PassThru
+    $emuArgs = "-avd MovieBoxTV_LowSpec -gpu $gpuMode -dns-server 94.140.14.14,94.140.15.15 -no-snapshot -no-boot-anim -no-metrics"
+    if ($proxyReady) { $emuArgs += " -http-proxy http://127.0.0.1:18765" }
+    $emuProc = Start-Process $emuExe -ArgumentList $emuArgs -PassThru
     for ($i = 0; $i -lt 90; $i++) {
         if ($emuProc.HasExited) { break }
         & $adbExe start-server 2>$null | Out-Null
@@ -434,10 +460,24 @@ if (-not $bootSuccess) {
     throw "Android Emulator did not finish booting on first run. Restart PC once and double-click 'MovieBox TV' on Desktop."
 }
 
-Write-Step "Installing MovieBox APK & configuring max audio..."
+Write-Step "Installing MovieBox APK, Ad-Block DNS & max audio..."
 & $adbExe install -r "$apkPath"
 if ($LASTEXITCODE -ne 0) {
     throw "APK install failed for $apkPath"
+}
+& $adbExe shell settings delete global http_proxy 2>$null | Out-Null
+$dotOpen = $false
+try {
+    $tcDot = New-Object Net.Sockets.TcpClient
+    $ar = $tcDot.BeginConnect("dns.adguard-dns.com", 853, $null, $null)
+    if ($ar.AsyncWaitHandle.WaitOne(1500, $false) -and $tcDot.Connected) { $dotOpen = $true }
+    $tcDot.Close()
+} catch {}
+if ($dotOpen) {
+    & $adbExe shell settings put global private_dns_mode hostname 2>$null | Out-Null
+    & $adbExe shell settings put global private_dns_specifier dns.adguard-dns.com 2>$null | Out-Null
+} else {
+    & $adbExe shell settings put global private_dns_mode off 2>$null | Out-Null
 }
 & $adbExe shell cmd media_session volume --stream 3 --set 15 2>$null | Out-Null
 & $adbExe shell cmd media_session volume --stream 1 --set 15 2>$null | Out-Null
@@ -450,9 +490,12 @@ if (Test-Path $cacheDir) { Remove-Item $cacheDir -Recurse -Force -ErrorAction Si
 if (-not $NoLaunch) {
     $pkgs = & $adbExe shell pm list packages com.community 2>$null
     $targetPkg = if ($pkgs -match "com\.community\.mbox\.tv") { "com.community.mbox.tv" } else { "com.community.oneroom" }
-    Write-Ok "Launching $targetPkg with Fullscreen + Mouse + Audio controller..."
+    Write-Ok "Launching $targetPkg (Ad-Block + Fullscreen + Audio Controller active)..."
     & $adbExe shell monkey -p $targetPkg -c android.intent.category.LAUNCHER 1 2>$null | Out-Null
-    $env:MOVIEBOX_ADB = $adbExe
-    Start-Process $pyExe -ArgumentList "`"$(Join-Path $RuntimeDir 'moviebox_controller.py')`"" -WorkingDirectory $RuntimeDir
+    $ctrlUp = $false
+    try { $tcUp = New-Object Net.Sockets.TcpClient("127.0.0.1", 18765); $tcUp.Close(); $ctrlUp = $true } catch {}
+    if (-not $ctrlUp -and (Test-Path $pyExe)) {
+        Start-Process $pyExe -ArgumentList "`"$ctrlPy`"" -WorkingDirectory $RuntimeDir
+    }
 }
 Write-Ok "ALL DONE! Double-click 'MovieBox TV' on Desktop anytime."

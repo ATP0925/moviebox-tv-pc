@@ -1,5 +1,7 @@
 """
-MovieBoxTV PC — Intelligent Keyboard, Mouse & Fullscreen Controller v2.6 (Portable + Low-Spec Ready)
+MovieBoxTV PC — Intelligent Keyboard, Mouse, Ad-Blocker & Fullscreen Controller v2.7
+- Built-in Zero-Root Ad-Block Proxy (127.0.0.1:18765): Blocks Hisavana, Eagllwin, Pangle,
+  AdMaven, AdMob, AppLovin, UnityAds, Mintegral & trackers while keeping streams fast
 - 100% Screen Utilization / True Borderless Fullscreen (Auto-engages & F11 / F toggle)
 - Solves Mouse Double-Click: High-precision OS hook debounces left clicks to 450ms
 - Right-Click = Back button (Clean PC navigation)
@@ -13,10 +15,12 @@ import ctypes
 from ctypes import wintypes
 import os
 import shutil
+import socket
 import subprocess
 import sys
 import threading
 import time
+from urllib.parse import urlsplit
 
 user32 = ctypes.windll.user32
 kernel32 = ctypes.windll.kernel32
@@ -27,8 +31,10 @@ def resolve_adb_path():
     candidates = [
         os.environ.get("MOVIEBOX_ADB", ""),
         os.path.join(BASE_DIR, "platform-tools", "adb.exe"),
+        r"C:\MovieBoxTV\platform-tools\adb.exe",
         r"C:\MovieBoxTV_Runtime\platform-tools\adb.exe",
         r"C:\Users\atpad\CustomAndroidRuntime\platform-tools\adb.exe",
+        os.path.expandvars(r"%LOCALAPPDATA%\MovieBoxTV\platform-tools\adb.exe"),
         os.path.expandvars(r"%LOCALAPPDATA%\Android\Sdk\platform-tools\adb.exe"),
         r"C:\LDPlayer\LDPlayer9\adb.exe",
         r"C:\LDPlayer\LDPlayer4.0\adb.exe",
@@ -201,6 +207,230 @@ user32.DispatchMessageW.restype = LRESULT
 user32.DispatchMessageW.argtypes = [ctypes.POINTER(wintypes.MSG)]
 
 
+ADBLOCK_PROXY_PORT = 18765
+
+ALLOW_SUFFIXES = (
+    "aoneroom.com",
+    "hakunaymatata.com",
+    "opensubtitles.com",
+    "moviebox.ng",
+    "android.com",
+    "gstatic.com",
+)
+
+EXACT_BLOCK_HOSTS = {
+    "adservice.google.com",
+    "an.facebook.com",
+    "app-measurement.com",
+    "empower-api.palmplaystore.com",
+    "feature-api.palmplaystore.com",
+    "ind-empower-api.palmplaystore.com",
+    "tracking.twibida.com",
+    "test-tracking.twibida.com",
+}
+
+BLOCK_SUFFIXES = (
+    "hisavana.com",
+    "eagllwin.com",
+    "ad-maven.com",
+    "admaven.com",
+    "pangle.io",
+    "pangleglobal.com",
+    "tiktokpangle.us",
+    "i18n-pglstatp.com",
+    "ibytedtos.com",
+    "doubleclick.net",
+    "googlesyndication.com",
+    "googleadservices.com",
+    "applovin.com",
+    "applvn.com",
+    "unityads.unity3d.com",
+    "vungle.com",
+    "rayjump.com",
+    "mbridge.com",
+    "ironsrc.com",
+    "ironsource.com",
+    "tradplusad.com",
+    "tradplus.com",
+    "toponad.com",
+    "anythinktech.com",
+    "inmobi.com",
+    "startappservice.com",
+    "chartboost.com",
+    "adcolony.com",
+    "bigo.sg",
+    "criteo.com",
+    "taboola.com",
+    "outbrain.com",
+    "pubmatic.com",
+    "rubiconproject.com",
+    "openx.net",
+    "smaato.net",
+    "adjust.com",
+    "appsflyer.com",
+    "branch.io",
+)
+
+
+def is_blocked_ad_host(host):
+    if not host:
+        return False
+    h = host.split(":")[0].strip("[] .").lower()
+    if not h:
+        return False
+    if h in EXACT_BLOCK_HOSTS:
+        return True
+    if "transsion-eagllwin" in h:
+        return True
+    for allowed in ALLOW_SUFFIXES:
+        if h == allowed or h.endswith("." + allowed):
+            return False
+    for blocked in BLOCK_SUFFIXES:
+        if h == blocked or h.endswith("." + blocked):
+            return True
+    return False
+
+
+class AdBlockProxy:
+    def __init__(self, host="127.0.0.1", port=ADBLOCK_PROXY_PORT):
+        self.host = host
+        self.port = port
+        self.server_sock = None
+        self.running = False
+        self.blocked_count = 0
+
+    def start(self):
+        self.server_sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        self.server_sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        self.server_sock.bind((self.host, self.port))
+        self.server_sock.listen(64)
+        self.running = True
+        threading.Thread(target=self._accept_loop, daemon=True).start()
+        log(f"[+] AdBlock Proxy active on {self.host}:{self.port} (Hisavana/Pangle/AdMaven/AdMob blocked)")
+
+    def stop(self):
+        self.running = False
+        if self.server_sock:
+            try:
+                self.server_sock.close()
+            except Exception:
+                pass
+
+    def _accept_loop(self):
+        while self.running:
+            try:
+                client_sock, _ = self.server_sock.accept()
+                threading.Thread(target=self._handle_client, args=(client_sock,), daemon=True).start()
+            except OSError:
+                break
+            except Exception:
+                pass
+
+    def _relay(self, src, dst):
+        try:
+            while True:
+                data = src.recv(65536)
+                if not data:
+                    break
+                dst.sendall(data)
+        except Exception:
+            pass
+        finally:
+            for s in (src, dst):
+                try:
+                    s.shutdown(socket.SHUT_RDWR)
+                except Exception:
+                    pass
+                try:
+                    s.close()
+                except Exception:
+                    pass
+
+    def _handle_client(self, client_sock):
+        remote_sock = None
+        try:
+            client_sock.settimeout(10)
+            buf = b""
+            while b"\r\n\r\n" not in buf and len(buf) < 65536:
+                chunk = client_sock.recv(4096)
+                if not chunk:
+                    break
+                buf += chunk
+            if not buf or b"\r\n" not in buf:
+                client_sock.close()
+                return
+
+            sep_idx = buf.find(b"\r\n\r\n")
+            header_bytes = buf[:sep_idx] if sep_idx != -1 else buf
+            body_rest = buf[sep_idx + 4:] if sep_idx != -1 else b""
+
+            lines = header_bytes.decode("latin-1", errors="ignore").split("\r\n")
+            req_parts = lines[0].split()
+            if len(req_parts) < 2:
+                client_sock.close()
+                return
+
+            method = req_parts[0].upper()
+            target = req_parts[1]
+            proto = req_parts[2] if len(req_parts) >= 3 else "HTTP/1.1"
+
+            if method == "CONNECT":
+                host_part, _, port_str = target.partition(":")
+                target_port = int(port_str) if port_str.isdigit() else 443
+                if is_blocked_ad_host(host_part):
+                    self.blocked_count += 1
+                    client_sock.sendall(b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                    client_sock.close()
+                    return
+                remote_sock = socket.create_connection((host_part, target_port), timeout=15)
+                client_sock.settimeout(None)
+                remote_sock.settimeout(None)
+                client_sock.sendall(b"HTTP/1.1 200 Connection Established\r\n\r\n")
+                if body_rest:
+                    remote_sock.sendall(body_rest)
+            else:
+                parsed = urlsplit(target)
+                target_host = parsed.hostname or ""
+                target_port = parsed.port or 80
+                if not target_host:
+                    for hdr in lines[1:]:
+                        if hdr.lower().startswith("host:"):
+                            hp = hdr.split(":", 1)[1].strip()
+                            target_host, _, pstr = hp.partition(":")
+                            if pstr.isdigit():
+                                target_port = int(pstr)
+                            break
+                if is_blocked_ad_host(target_host):
+                    self.blocked_count += 1
+                    client_sock.sendall(b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                    client_sock.close()
+                    return
+                path_q = parsed.path or "/"
+                if parsed.query:
+                    path_q += "?" + parsed.query
+                out_headers = [f"{method} {path_q} {proto}"]
+                for hdr in lines[1:]:
+                    if hdr and not hdr.lower().startswith("proxy-connection:"):
+                        out_headers.append(hdr)
+                raw_req = ("\r\n".join(out_headers) + "\r\n\r\n").encode("latin-1") + body_rest
+                remote_sock = socket.create_connection((target_host, target_port), timeout=15)
+                client_sock.settimeout(None)
+                remote_sock.settimeout(None)
+                remote_sock.sendall(raw_req)
+
+            t1 = threading.Thread(target=self._relay, args=(client_sock, remote_sock), daemon=True)
+            t2 = threading.Thread(target=self._relay, args=(remote_sock, client_sock), daemon=True)
+            t1.start()
+            t2.start()
+        except Exception:
+            for s in (client_sock, remote_sock):
+                if s:
+                    try:
+                        s.close()
+                    except Exception:
+                        pass
+
+
 class MovieBoxController:
     def __init__(self):
         self.adb_proc = None
@@ -208,6 +438,7 @@ class MovieBoxController:
         self.fullscreen = False
         self.saved_style = None
         self.saved_rect = None
+        self.adblock_proxy = AdBlockProxy()
         
         # Debounce and State Tracking
         self.last_scroll_time = 0
@@ -223,7 +454,11 @@ class MovieBoxController:
         self.cached_emulator_hwnd = None
         self.toolbar_hwnds = []
 
-        log(f"Initializing MovieBoxController v2.6 (ADB: {ADB_PATH})...")
+        log(f"Initializing MovieBoxController v2.7 (ADB: {ADB_PATH})...")
+        try:
+            self.adblock_proxy.start()
+        except Exception as e:
+            log(f"[-] AdBlock Proxy bind warning (port {ADBLOCK_PROXY_PORT}): {e}")
         self.start_adb_shell()
 
     def start_adb_shell(self):
@@ -242,6 +477,8 @@ class MovieBoxController:
             log(f"[-] ADB shell pipe error: {e}")
 
     def send_key(self, keycode):
+        if not self.adb_proc or self.adb_proc.poll() is not None:
+            self.start_adb_shell()
         if self.adb_proc and self.adb_proc.stdin:
             try:
                 self.adb_proc.stdin.write(f"input keyevent {keycode}\n")
@@ -657,6 +894,8 @@ class MovieBoxController:
                     self.running = False
                     if self.mouse_hook:
                         user32.UnhookWindowsHookEx(self.mouse_hook)
+                    if self.adblock_proxy:
+                        self.adblock_proxy.stop()
                     if self.adb_proc:
                         try:
                             self.adb_proc.terminate()
@@ -668,8 +907,9 @@ class MovieBoxController:
 
     def run(self):
         log("==============================================================")
-        log("  🎬 MovieBoxTV PC — Intelligent Keyboard, Mouse & Fullscreen")
+        log("  MovieBoxTV PC v2.7 — Controls, Fullscreen & Ad-Blocker")
         log("==============================================================")
+        log(f"  Ad-Blocker Proxy     : Active on 127.0.0.1:{ADBLOCK_PROXY_PORT} (Hisavana/Pangle/AdMob OFF)")
         log("  ✓ Fullscreen           : F / F11 / Alt+Enter (Auto-Activated)")
         log("  ✓ Mouse Double-Click   : Filtered & Debounced (Strict 1-Click)")
         log("  ✓ Right-Click          : Instant Back / Close Menu")

@@ -55,8 +55,33 @@ if not exist "%ADB_EXE%" (
 
 set "MOVIEBOX_ADB=%ADB_EXE%"
 
-:: Close stale controller only
-powershell -NoProfile -Command "Get-CimInstance Win32_Process | Where-Object { $_.CommandLine -like '*moviebox_controller.py*' } | ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }" >nul 2>&1
+:: Find Python + Controller upfront so AdBlock Proxy (port 18765) boots BEFORE Emulator
+set "PYW_EXE=%RUNTIME_DIR%\python\pythonw.exe"
+if not exist "%PYW_EXE%" set "PYW_EXE=%SELF_DIR%\python\pythonw.exe"
+if not exist "%PYW_EXE%" (
+    for /f "delims=" %%P in ('where pythonw.exe 2^>nul') do (
+        set "PYW_EXE=%%P"
+        goto pyw_found
+    )
+)
+:pyw_found
+set "CTRL_PY=%SELF_DIR%\moviebox_controller.py"
+if not exist "%CTRL_PY%" set "CTRL_PY=%RUNTIME_DIR%\moviebox_controller.py"
+
+:: Ensure AdBlock Proxy + Controller v2.7 is running on 127.0.0.1:18765
+powershell -NoProfile -Command "try { $c=New-Object Net.Sockets.TcpClient('127.0.0.1',18765); $c.Close(); exit 0 } catch { exit 1 }" >nul 2>&1
+if %ERRORLEVEL% NEQ 0 (
+    powershell -NoProfile -Command "Get-CimInstance Win32_Process | Where-Object { $_.CommandLine -like '*moviebox_controller.py*' } | ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }" >nul 2>&1
+    if exist "%PYW_EXE%" if exist "%CTRL_PY%" (
+        echo [*] Starting Ad-Blocker Proxy ^& Smart Controller...
+        start "" "%PYW_EXE%" "%CTRL_PY%"
+        powershell -NoProfile -Command "for($i=0;$i -lt 15;$i++){ Start-Sleep -Milliseconds 200; try{$c=New-Object Net.Sockets.TcpClient('127.0.0.1',18765);$c.Close();exit 0}catch{} }; exit 1" >nul 2>&1
+    )
+)
+
+set "PROXY_ARG="
+powershell -NoProfile -Command "try { $c=New-Object Net.Sockets.TcpClient('127.0.0.1',18765); $c.Close(); exit 0 } catch { exit 1 }" >nul 2>&1
+if %ERRORLEVEL% EQU 0 set "PROXY_ARG=-http-proxy http://127.0.0.1:18765"
 
 :: Clear stale lock files
 for %%A in (MovieBoxTV_LowSpec MovieBoxTV_PC) do (
@@ -80,9 +105,8 @@ if not exist "%RUNTIME_DIR%\avd\MovieBoxTV_LowSpec.ini" (
 )
 
 if exist "%EMU_EXE%" (
-    echo [*] Starting Low-Spec Android TV Runtime (%TARGET_AVD%)...
-    :: Uses hw.gpu.mode from config.ini (auto or swiftshader_indirect fallback)
-    start "" "%EMU_EXE%" -avd %TARGET_AVD% -no-snapshot -no-boot-anim -no-metrics
+    echo [*] Starting Low-Spec Android TV Runtime (%TARGET_AVD% + AdGuard/Proxy AdBlock)...
+    start "" "%EMU_EXE%" -avd %TARGET_AVD% -dns-server 94.140.14.14,94.140.15.15 %PROXY_ARG% -no-snapshot -no-boot-anim -no-metrics
 ) else (
     if exist "C:\LDPlayer\LDPlayer9\dnplayer.exe" start "" "C:\LDPlayer\LDPlayer9\dnplayer.exe"
     if exist "D:\LDPlayer\LDPlayer9\dnplayer.exe" start "" "D:\LDPlayer\LDPlayer9\dnplayer.exe"
@@ -113,6 +137,16 @@ if %ERRORLEVEL% NEQ 0 (
     )
 )
 
+:: Enforce System-Wide Android AdGuard Private DNS + clean stale proxy DB
+"%ADB_EXE%" shell settings delete global http_proxy >nul 2>&1
+powershell -NoProfile -Command "try { $c=New-Object Net.Sockets.TcpClient; $ar=$c.BeginConnect('dns.adguard-dns.com',853,$null,$null); if($ar.AsyncWaitHandle.WaitOne(1500,$false) -and $c.Connected){ $c.Close(); exit 0 }; $c.Close(); exit 1 } catch { exit 1 }" >nul 2>&1
+if %ERRORLEVEL% EQU 0 (
+    "%ADB_EXE%" shell settings put global private_dns_mode hostname >nul 2>&1
+    "%ADB_EXE%" shell settings put global private_dns_specifier dns.adguard-dns.com >nul 2>&1
+) else (
+    "%ADB_EXE%" shell settings put global private_dns_mode off >nul 2>&1
+)
+
 :: Max media volume + landscape orientation
 "%ADB_EXE%" shell cmd media_session volume --stream 3 --set 15 >nul 2>&1
 "%ADB_EXE%" shell cmd media_session volume --stream 1 --set 15 >nul 2>&1
@@ -121,30 +155,19 @@ if %ERRORLEVEL% NEQ 0 (
 "%ADB_EXE%" shell settings put system user_rotation 1 >nul 2>&1
 
 :launch_app
-echo [*] Launching MovieBox app...
+echo [*] Launching MovieBox app (Ad-Free Mode)...
 set "TARGET_PKG=com.community.oneroom"
 "%ADB_EXE%" shell pm list packages 2>nul | findstr "com.community.mbox.tv" >nul
 if %ERRORLEVEL% EQU 0 set "TARGET_PKG=com.community.mbox.tv"
 
+"%ADB_EXE%" shell am force-stop %TARGET_PKG% >nul 2>&1
 "%ADB_EXE%" shell monkey -p %TARGET_PKG% -c android.intent.category.LAUNCHER 1 >nul 2>&1
 powershell -NoProfile -Command "(New-Object -ComObject WScript.Shell).AppActivate('Android Emulator')" >nul 2>&1
 
-set "PYW_EXE=%RUNTIME_DIR%\python\pythonw.exe"
-if not exist "%PYW_EXE%" set "PYW_EXE=%SELF_DIR%\python\pythonw.exe"
-if not exist "%PYW_EXE%" (
-    for /f "delims=" %%P in ('where pythonw.exe 2^>nul') do (
-        set "PYW_EXE=%%P"
-        goto start_ctrl
-    )
-)
-
-:start_ctrl
-set "CTRL_PY=%SELF_DIR%\moviebox_controller.py"
-if not exist "%CTRL_PY%" set "CTRL_PY=%RUNTIME_DIR%\moviebox_controller.py"
-
-if exist "%PYW_EXE%" (
-    if exist "%CTRL_PY%" (
-        echo [*] Starting Smart Keyboard / Mouse / Fullscreen Controller...
+powershell -NoProfile -Command "try { $c=New-Object Net.Sockets.TcpClient('127.0.0.1',18765); $c.Close(); exit 0 } catch { exit 1 }" >nul 2>&1
+if %ERRORLEVEL% NEQ 0 (
+    if exist "%PYW_EXE%" if exist "%CTRL_PY%" (
+        echo [*] Starting Smart Keyboard / Mouse / AdBlock Controller...
         start "" "%PYW_EXE%" "%CTRL_PY%"
     )
 )

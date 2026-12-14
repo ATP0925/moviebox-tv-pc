@@ -17,7 +17,7 @@ What it automatically does (Zero pre-installed Python / Java / Android Studio ne
 2. Detects **LDPlayer / MEmu** if already installed, OR downloads portable **JDK 17**, **Android SDK Tools**, **Python 3.12 embed**, and an ARM-compatible **Android 11 image** (`system-images;android-30;google_apis_playstore;x86_64`) into `C:\MovieBoxTV`, plus installs & verifies **AEHD / Windows Hypervisor Platform** (`emulator-check.exe accel`).
 3. Auto-tunes AVD specs (`MovieBoxTV_LowSpec`) to match the PC's RAM & CPU (`1536–4096 MB` RAM, `2–4` cores, `720p` / `1080p`, `-gpu auto`, `-no-snapshot`).
 4. Downloads and installs the official MovieBox APK (`MovieBox_v4.0.04.1119.03.apk`, or automatically uses any `MovieBox*.apk` placed next to the installer).
-5. Applies Android media stream volume fixes (`cmd media_session volume --stream 3 --set 15`) and creates a single Desktop shortcut: **`MovieBox TV`**.
+5. **Applies Android media stream volume fixes (`cmd media_session volume --stream 3 --set 15`), enables AdGuard Private DNS (`dns.adguard-dns.com`) + built-in Ad-Blocker Proxy (`127.0.0.1:18765`), and creates a single Desktop shortcut: `MovieBox TV`.**
 
 ### Brand-New PC Requirements
 - **OS:** Windows 10 (1803+) or Windows 11 (64-bit) — no Python, Java, Git, or Android Studio required beforehand.
