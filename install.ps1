@@ -74,8 +74,15 @@ try {
     $targetDir = Ensure-WritableInstallDir
     Write-Host "[1/3] Downloading MovieBox TV Emulator scripts to $targetDir ..." -ForegroundColor Cyan
 
+    # Remove any legacy red web-app leftovers if present from an older install
+    foreach ($legacy in @("Launch_Direct.ps1", "Launch_Direct_Silent.vbs", "MovieBox_Direct_Server.ps1", "2_Play_Without_Emulator_UltraLowSpec.bat", "public")) {
+        $lp = Join-Path $targetDir $legacy
+        if (Test-Path $lp) { Remove-Item $lp -Recurse -Force -ErrorAction SilentlyContinue }
+    }
+
     $kitFiles = @(
         "Setup_LowSpec_Emulator.ps1",
+        "Launch_MovieBoxTV.ps1",
         "Launch_MovieBoxTV_Emulator.bat",
         "Launch_MovieBoxTV_Silent.vbs",
         "Clear_MovieBox_History.bat",

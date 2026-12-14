@@ -733,6 +733,12 @@ class MovieBoxController:
             if not hwnd:
                 continue
 
+            fg = user32.GetForegroundWindow()
+            fg_root = (user32.GetAncestor(fg, GA_ROOT) or fg) if fg else None
+            if not fg_root or (fg_root != hwnd and not self.is_emulator_hwnd(fg_root)):
+                self.key_down_states.clear()
+                continue
+
             # Directional Pad (WASD & Arrows) with clean repeat rate
             if self.check_nav_repeat('UP', VK_KEY_W) or self.check_nav_repeat('UP', VK_UP):
                 self.send_key(AKEY_DPAD_UP)

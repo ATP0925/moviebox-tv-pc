@@ -15,13 +15,14 @@ if (-not (Test-Path $vbsPath)) {
     throw "Missing launcher script: $vbsPath"
 }
 
-function Save-Shortcut($Path, $Target, $Args, $WorkDir, $Desc) {
+function Save-Shortcut($Path, $Target, $ArgStr, $WorkDir, $Desc) {
     try {
         $parent = Split-Path $Path -Parent
         if (-not (Test-Path $parent)) { New-Item -ItemType Directory -Force -Path $parent | Out-Null }
+        if (Test-Path $Path) { Remove-Item $Path -Force -ErrorAction SilentlyContinue }
         $lnk = $wsh.CreateShortcut($Path)
         $lnk.TargetPath = $Target
-        if ($Args) { $lnk.Arguments = $Args }
+        if ($ArgStr) { $lnk.Arguments = $ArgStr }
         $lnk.WorkingDirectory = $WorkDir
         if (Test-Path $ico) { $lnk.IconLocation = "$ico,0" }
         $lnk.Description = $Desc

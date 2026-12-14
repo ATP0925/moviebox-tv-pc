@@ -124,7 +124,7 @@ if (-not $apkPath) {
 
 # Sync helper files into RuntimeDir if KitDir differs
 if ($KitDir -ne $RuntimeDir) {
-    foreach ($f in @("moviebox_controller.py", "Launch_MovieBoxTV_Emulator.bat", "Launch_MovieBoxTV_Silent.vbs", "Clear_MovieBox_History.bat", "Update_MovieBoxTV.bat", "Create_Desktop_Shortcuts.ps1", "moviebox.ico")) {
+    foreach ($f in @("moviebox_controller.py", "Launch_MovieBoxTV.ps1", "Launch_MovieBoxTV_Emulator.bat", "Launch_MovieBoxTV_Silent.vbs", "Clear_MovieBox_History.bat", "Update_MovieBoxTV.bat", "Create_Desktop_Shortcuts.ps1", "moviebox.ico")) {
         $src = Join-Path $KitDir $f
         if (Test-Path $src) { Copy-Item $src (Join-Path $RuntimeDir $f) -Force }
     }
@@ -432,10 +432,10 @@ if ((Test-Path $pyExe) -and (Test-Path $ctrlPy)) {
 Write-Step "Booting Android runtime to install MovieBox APK (~45-90s first boot)..."
 $emuExe = Join-Path $RuntimeDir "emulator\emulator.exe"
 $bootSuccess = $false
-foreach ($gpuMode in @("auto", "swiftshader_indirect")) {
-    if ($gpuMode -eq "swiftshader_indirect") {
-        Write-Warn "GPU mode 'auto' failed on this PC - switching to compatible software renderer (swiftshader_indirect)..."
-        Set-AvdConfigKeys $cfgPath @{ "hw.gpu.mode" = "swiftshader_indirect" }
+$usedGpuMode = "auto"
+foreach ($gpuMode in @("auto", "host", "swiftshader_indirect")) {
+    if ($gpuMode -ne "auto") {
+        Write-Warn "Trying GPU mode '$gpuMode'..."
     }
     $emuArgs = "-avd MovieBoxTV_LowSpec -gpu $gpuMode -dns-server 94.140.14.14,94.140.15.15 -no-snapshot -no-boot-anim -no-metrics"
     if ($proxyReady) { $emuArgs += " -http-proxy http://127.0.0.1:18765" }
@@ -446,6 +446,7 @@ foreach ($gpuMode in @("auto", "swiftshader_indirect")) {
         $booted = (& $adbExe shell getprop sys.boot_completed 2>$null) -join ""
         if ($booted.Trim() -eq "1") {
             $bootSuccess = $true
+            $usedGpuMode = $gpuMode
             break
         }
         Start-Sleep -Seconds 2
@@ -455,16 +456,21 @@ foreach ($gpuMode in @("auto", "swiftshader_indirect")) {
         try { Stop-Process -Id $emuProc.Id -Force -ErrorAction SilentlyContinue } catch {}
     }
 }
+if ($bootSuccess) {
+    Set-AvdConfigKeys $cfgPath @{ "hw.gpu.mode" = $usedGpuMode }
+}
 
 if (-not $bootSuccess) {
     throw "Android Emulator did not finish booting on first run. Restart PC once and double-click 'MovieBox TV' on Desktop."
 }
 
-Write-Step "Installing MovieBox APK, Ad-Block DNS & max audio..."
+Write-Step "Installing MovieBox APK, Ad-Block DNS, popunder guard & max audio..."
 & $adbExe install -r "$apkPath"
 if ($LASTEXITCODE -ne 0) {
     throw "APK install failed for $apkPath"
 }
+& $adbExe shell pm disable-user --user 0 com.android.chrome 2>$null | Out-Null
+& $adbExe shell pm disable-user --user 0 org.chromium.webview_shell 2>$null | Out-Null
 & $adbExe shell settings delete global http_proxy 2>$null | Out-Null
 $dotOpen = $false
 try {
@@ -491,7 +497,11 @@ if (-not $NoLaunch) {
     $pkgs = & $adbExe shell pm list packages com.community 2>$null
     $targetPkg = if ($pkgs -match "com\.community\.mbox\.tv") { "com.community.mbox.tv" } else { "com.community.oneroom" }
     Write-Ok "Launching $targetPkg (Ad-Block + Fullscreen + Audio Controller active)..."
-    & $adbExe shell monkey -p $targetPkg -c android.intent.category.LAUNCHER 1 2>$null | Out-Null
+    if ($targetPkg -eq "com.community.oneroom") {
+        & $adbExe shell am start -n "com.community.oneroom/com.community.oneroom.c.a" 2>$null | Out-Null
+    } else {
+        & $adbExe shell monkey -p $targetPkg -c android.intent.category.LAUNCHER 1 2>$null | Out-Null
+    }
     $ctrlUp = $false
     try { $tcUp = New-Object Net.Sockets.TcpClient("127.0.0.1", 18765); $tcUp.Close(); $ctrlUp = $true } catch {}
     if (-not $ctrlUp -and (Test-Path $pyExe)) {
