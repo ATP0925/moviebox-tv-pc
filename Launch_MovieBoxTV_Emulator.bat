@@ -7,13 +7,18 @@ echo   MovieBox TV - Low-Spec PC Emulator Launcher
 echo ============================================================
 echo.
 
+set "SILENT_MODE=0"
+if /i "%~1"=="--silent" set "SILENT_MODE=1"
+
 set "SELF_DIR=%~dp0"
 if "%SELF_DIR:~-1%"=="\" set "SELF_DIR=%SELF_DIR:~0,-1%"
 
 set "RUNTIME_DIR=%SELF_DIR%"
 if not exist "%RUNTIME_DIR%\platform-tools\adb.exe" (
+    if exist "C:\MovieBoxTV\platform-tools\adb.exe" set "RUNTIME_DIR=C:\MovieBoxTV"
     if exist "C:\MovieBoxTV\Runtime\platform-tools\adb.exe" set "RUNTIME_DIR=C:\MovieBoxTV\Runtime"
     if exist "C:\MovieBoxTV_Runtime\platform-tools\adb.exe" set "RUNTIME_DIR=C:\MovieBoxTV_Runtime"
+    if exist "%LOCALAPPDATA%\MovieBoxTV\platform-tools\adb.exe" set "RUNTIME_DIR=%LOCALAPPDATA%\MovieBoxTV"
     if exist "%LOCALAPPDATA%\MovieBoxTV\Runtime\platform-tools\adb.exe" set "RUNTIME_DIR=%LOCALAPPDATA%\MovieBoxTV\Runtime"
     if exist "C:\Users\atpad\CustomAndroidRuntime\platform-tools\adb.exe" set "RUNTIME_DIR=C:\Users\atpad\CustomAndroidRuntime"
 )
@@ -39,8 +44,12 @@ if not exist "%ADB_EXE%" (
         powershell -NoProfile -ExecutionPolicy Bypass -File "%SELF_DIR%\Launch_Direct.ps1"
         exit /b 0
     )
-    echo [!] Runtime not installed yet. Run 1_Install_LowSpec_Emulator.bat first!
-    pause
+    if "%SILENT_MODE%"=="1" (
+        powershell -NoProfile -Command "Add-Type -AssemblyName System.Windows.Forms; [System.Windows.Forms.MessageBox]::Show('MovieBox Emulator runtime not found. Please run 1_Install_LowSpec_Emulator.bat or the PowerShell install command first.', 'MovieBox TV')"
+    ) else (
+        echo [!] Runtime not installed yet. Run 1_Install_LowSpec_Emulator.bat first!
+        pause
+    )
     exit /b 1
 )
 
@@ -72,7 +81,8 @@ if not exist "%RUNTIME_DIR%\avd\MovieBoxTV_LowSpec.ini" (
 
 if exist "%EMU_EXE%" (
     echo [*] Starting Low-Spec Android TV Runtime (%TARGET_AVD%)...
-    start "" "%EMU_EXE%" -avd %TARGET_AVD% -gpu auto -no-snapshot -no-boot-anim -no-metrics
+    :: Uses hw.gpu.mode from config.ini (auto or swiftshader_indirect fallback)
+    start "" "%EMU_EXE%" -avd %TARGET_AVD% -no-snapshot -no-boot-anim -no-metrics
 ) else (
     if exist "C:\LDPlayer\LDPlayer9\dnplayer.exe" start "" "C:\LDPlayer\LDPlayer9\dnplayer.exe"
     if exist "D:\LDPlayer\LDPlayer9\dnplayer.exe" start "" "D:\LDPlayer\LDPlayer9\dnplayer.exe"
@@ -91,10 +101,24 @@ if %ERRORLEVEL% NEQ 0 (
     goto wait_loop
 )
 
-:: Max media volume + fix silent audio stream
+:: Auto-resume APK install if PC restarted right before APK was installed
+"%ADB_EXE%" shell pm list packages 2>nul | findstr "com.community" >nul
+if %ERRORLEVEL% NEQ 0 (
+    if exist "%RUNTIME_DIR%\MovieBox.apk" (
+        echo [*] Finishing first-time MovieBox APK installation...
+        "%ADB_EXE%" install -r "%RUNTIME_DIR%\MovieBox.apk" >nul 2>&1
+    ) else if exist "%SELF_DIR%\MovieBox.apk" (
+        echo [*] Finishing first-time MovieBox APK installation...
+        "%ADB_EXE%" install -r "%SELF_DIR%\MovieBox.apk" >nul 2>&1
+    )
+)
+
+:: Max media volume + landscape orientation
 "%ADB_EXE%" shell cmd media_session volume --stream 3 --set 15 >nul 2>&1
 "%ADB_EXE%" shell cmd media_session volume --stream 1 --set 15 >nul 2>&1
 "%ADB_EXE%" shell settings put system volume_music_speaker 15 >nul 2>&1
+"%ADB_EXE%" shell settings put system accelerometer_rotation 0 >nul 2>&1
+"%ADB_EXE%" shell settings put system user_rotation 1 >nul 2>&1
 
 :launch_app
 echo [*] Launching MovieBox app...

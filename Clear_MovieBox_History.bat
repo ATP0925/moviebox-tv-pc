@@ -11,10 +11,16 @@ set "SELF_DIR=%~dp0"
 if "%SELF_DIR:~-1%"=="\" set "SELF_DIR=%SELF_DIR:~0,-1%"
 
 set "ADB_EXE=%SELF_DIR%\platform-tools\adb.exe"
+if not exist "%ADB_EXE%" set "ADB_EXE=C:\MovieBoxTV\platform-tools\adb.exe"
 if not exist "%ADB_EXE%" set "ADB_EXE=C:\MovieBoxTV\Runtime\platform-tools\adb.exe"
 if not exist "%ADB_EXE%" set "ADB_EXE=C:\MovieBoxTV_Runtime\platform-tools\adb.exe"
+if not exist "%ADB_EXE%" set "ADB_EXE=%LOCALAPPDATA%\MovieBoxTV\platform-tools\adb.exe"
 if not exist "%ADB_EXE%" set "ADB_EXE=%LOCALAPPDATA%\MovieBoxTV\Runtime\platform-tools\adb.exe"
-if not exist "%ADB_EXE%" set "ADB_EXE=C:\Users\atpad\CustomAndroidRuntime\platform-tools\adb.exe"
+if not exist "%ADB_EXE%" (
+    if exist "C:\LDPlayer\LDPlayer9\adb.exe" set "ADB_EXE=C:\LDPlayer\LDPlayer9\adb.exe"
+    if exist "D:\LDPlayer\LDPlayer9\adb.exe" set "ADB_EXE=D:\LDPlayer\LDPlayer9\adb.exe"
+    if exist "C:\Program Files\Microvirt\MEmu\adb.exe" set "ADB_EXE=C:\Program Files\Microvirt\MEmu\adb.exe"
+)
 if not exist "%ADB_EXE%" (
     echo [!] ADB not found; make sure emulator is installed/running.
     pause

@@ -44,8 +44,7 @@ function Expand-ZipFast($ZipPath, $DestDir) {
         & $tarExe -xf "$ZipPath" -C "$DestDir" 2>$null
         if ($LASTEXITCODE -eq 0) { return }
     }
-    Add-Type -AssemblyName System.IO.Compression.FileSystem
-    [System.IO.Compression.ZipFile]::ExtractToDirectory($ZipPath, $DestDir)
+    Expand-Archive -Path $ZipPath -DestinationPath $DestDir -Force
 }
 
 function Find-MovieBoxApk {
@@ -68,6 +67,17 @@ function Find-MovieBoxApk {
         }
     }
     return $null
+}
+
+function Set-AvdConfigKeys($CfgPath, $Updates) {
+    $cfgLines = if (Test-Path $CfgPath) { Get-Content $CfgPath } else { @() }
+    $cfgMap = [ordered]@{}
+    foreach ($line in $cfgLines) {
+        if ($line -match "^([^=]+)=(.*)$") { $cfgMap[$Matches[1].Trim()] = $Matches[2] }
+    }
+    foreach ($k in $Updates.Keys) { $cfgMap[$k] = $Updates[$k] }
+    $outLines = foreach ($k in $cfgMap.Keys) { "$k=$($cfgMap[$k])" }
+    Set-Content -Path $CfgPath -Value $outLines -Encoding ASCII
 }
 
 # 1. Inspect PC Specs
@@ -102,13 +112,13 @@ if (-not $apkPath) {
 
 # Sync helper files into RuntimeDir if KitDir differs
 if ($KitDir -ne $RuntimeDir) {
-    foreach ($f in @("moviebox_controller.py", "Launch_MovieBoxTV_Emulator.bat", "Launch_MovieBoxTV_Silent.vbs", "Clear_MovieBox_History.bat", "Create_Desktop_Shortcuts.ps1", "Launch_Direct.ps1", "Launch_Direct_Silent.vbs", "MovieBox_Direct_Server.ps1", "moviebox.ico")) {
+    foreach ($f in @("moviebox_controller.py", "Launch_MovieBoxTV_Emulator.bat", "Launch_MovieBoxTV_Silent.vbs", "Clear_MovieBox_History.bat", "Create_Desktop_Shortcuts.ps1", "moviebox.ico")) {
         $src = Join-Path $KitDir $f
         if (Test-Path $src) { Copy-Item $src (Join-Path $RuntimeDir $f) -Force }
     }
 }
 
-# 3. Check if friend ALREADY uses a lightweight PC emulator (LDPlayer / MEmu)
+# 3. Check if friend already has a lightweight third-party emulator (optional speedup)
 $existingAdbCandidates = @(
     @{ Name = "LDPlayer 9"; Adb = "C:\LDPlayer\LDPlayer9\adb.exe"; Exe = "C:\LDPlayer\LDPlayer9\dnplayer.exe" },
     @{ Name = "LDPlayer 9 (D:)"; Adb = "D:\LDPlayer\LDPlayer9\adb.exe"; Exe = "D:\LDPlayer\LDPlayer9\dnplayer.exe" },
@@ -151,40 +161,44 @@ if ($foundThirdParty) {
     }
 }
 
-# 4. Hardware checks for Custom Android Emulator
+# 4. Hardware checks before building built-in Google Android Emulator from zero
 if ($freeGB -lt 6.5) {
-    throw "Only $freeGB GB free on ${driveLetter}: (Android Emulator needs ~7 GB free)."
+    throw "Only $freeGB GB free on ${driveLetter}:. Built-in Android Emulator needs at least 7 GB free space."
 }
 if (-not $vtxReady) {
-    throw "CPU hardware virtualization (VT-x / SVM) is disabled."
+    throw "CPU Hardware Virtualization (Intel VT-x / AMD SVM) is OFF in BIOS. Open BIOS (F2/F10/Del on boot), enable Virtualization Technology, save & run again."
 }
 if ($ramGB -lt 3.5) {
     if ($Auto) {
-        throw "PC has $ramGB GB RAM (< 3.5 GB required for Android 11 Emulator)."
+        throw "PC has only $ramGB GB RAM. Android 11 Emulator needs at least 4 GB RAM (3.5 GB minimum)."
     }
     Write-Warn "PC has $ramGB GB RAM. Android 11 Emulator may lag under 4 GB RAM."
     $cont = Read-Host "Still try Emulator install anyway? [y/N]"
-    if ($cont -notmatch "^[Yy]") { throw "User chose Direct Mode for low RAM." }
+    if ($cont -notmatch "^[Yy]") { throw "Cancelled due to low RAM ($ramGB GB)." }
 }
 
-# 4.5 Brand-New PC Check: Microsoft Visual C++ 2015-2022 x64 Runtime
+# 5. Download Lightweight Components Needed From Zero (Zero Pre-Installed Tools Required)
 $cacheDir = Join-Path $RuntimeDir "_downloads"
 New-Item -ItemType Directory -Force -Path $cacheDir | Out-Null
 
-if (-not (Test-Path "$env:SystemRoot\System32\vcruntime140.dll") -or -not (Test-Path "$env:SystemRoot\System32\msvcp140.dll")) {
-    Write-Step "Installing Microsoft Visual C++ x64 Runtime (needed on brand-new Windows PC)..."
-    $vcExe = Join-Path $cacheDir "vc_redist.x64.exe"
+# Ensure %USERPROFILE%\.android\repositories.cfg exists so sdkmanager runs cleanly on blank PCs
+$dotAndroid = Join-Path $env:USERPROFILE ".android"
+New-Item -ItemType Directory -Force -Path $dotAndroid | Out-Null
+$repoCfg = Join-Path $dotAndroid "repositories.cfg"
+if (-not (Test-Path $repoCfg)) { Set-Content -Path $repoCfg -Value "" -Encoding ASCII }
+
+$needVcRedist = (-not (Test-Path "$env:SystemRoot\System32\vcruntime140.dll")) -or (-not (Test-Path "$env:SystemRoot\System32\msvcp140.dll"))
+$vcExe = Join-Path $cacheDir "vc_redist.x64.exe"
+if ($needVcRedist) {
     try {
         Download-FileSafe "https://aka.ms/vs/17/release/vc_redist.x64.exe" $vcExe
-        Start-Process $vcExe -ArgumentList "/install /quiet /norestart" -Verb RunAs -Wait -ErrorAction Stop
-        Write-Ok "Visual C++ x64 Runtime installed."
     } catch {
-        Write-Warn "Skipped optional system VC++ Redist install (emulator bundles local copy)."
+        Write-Warn "Could not pre-fetch VC++ Redistributable (emulator bundles local copy)."
+        $needVcRedist = $false
     }
 }
 
-# 5. Install Portable Python (so moviebox_controller.py runs without pre-installed Python)
-
+# 5b. Portable Python 3.12 embed (~10 MB)
 $pyExe = Join-Path $RuntimeDir "python\pythonw.exe"
 if (-not (Test-Path $pyExe)) {
     $pyZip = Join-Path $cacheDir "python-embed.zip"
@@ -194,7 +208,7 @@ if (-not (Test-Path $pyExe)) {
     Write-Ok "Portable Python installed."
 }
 
-# 6. Install Portable JDK 17
+# 6. Portable JDK 17
 $jdkDir = Join-Path $RuntimeDir "jdk-17"
 $javaExe = Get-ChildItem -Path $jdkDir -Filter "java.exe" -Recurse -ErrorAction SilentlyContinue | Select-Object -First 1
 if (-not $javaExe) {
@@ -206,15 +220,16 @@ if (-not $javaExe) {
     Expand-ZipFast $jdkZip $jdkTmp
     $inner = Get-ChildItem $jdkTmp -Directory | Select-Object -First 1
     if (Test-Path $jdkDir) { Remove-Item $jdkDir -Recurse -Force }
+    Start-Sleep -Milliseconds 300
     if ($inner) { Move-Item $inner.FullName $jdkDir } else { Move-Item $jdkTmp $jdkDir }
-    if (Test-Path $jdkTmp) { Remove-Item $jdkTmp -Recurse -Force }
+    if (Test-Path $jdkTmp) { Remove-Item $jdkTmp -Recurse -Force -ErrorAction SilentlyContinue }
     $javaExe = Get-ChildItem -Path $jdkDir -Filter "java.exe" -Recurse | Select-Object -First 1
 }
 $jdkRoot = Split-Path (Split-Path $javaExe.FullName -Parent) -Parent
 $env:JAVA_HOME = $jdkRoot
 Write-Ok "JAVA_HOME = $jdkRoot"
 
-# 7. Install Platform Tools
+# 7. Platform Tools (adb.exe)
 $adbExe = Join-Path $RuntimeDir "platform-tools\adb.exe"
 if (-not (Test-Path $adbExe)) {
     $ptZip = Join-Path $cacheDir "platform-tools.zip"
@@ -224,7 +239,7 @@ if (-not (Test-Path $adbExe)) {
 }
 Write-Ok "ADB ready at $adbExe"
 
-# 8. Install Command-Line Tools
+# 8. Command-Line Tools (sdkmanager / avdmanager)
 $sdkManager = Join-Path $RuntimeDir "cmdline-tools\latest\bin\sdkmanager.bat"
 $avdManager = Join-Path $RuntimeDir "cmdline-tools\latest\bin\avdmanager.bat"
 if (-not (Test-Path $sdkManager)) {
@@ -238,7 +253,7 @@ if (-not (Test-Path $sdkManager)) {
     $latestDir = Join-Path $RuntimeDir "cmdline-tools\latest"
     if (Test-Path $latestDir) { Remove-Item $latestDir -Recurse -Force }
     Move-Item (Join-Path $cmdTmp "cmdline-tools") $latestDir
-    Remove-Item $cmdTmp -Recurse -Force
+    Remove-Item $cmdTmp -Recurse -Force -ErrorAction SilentlyContinue
 }
 
 $env:ANDROID_HOME = $RuntimeDir
@@ -246,48 +261,48 @@ $env:ANDROID_SDK_ROOT = $RuntimeDir
 $env:ANDROID_AVD_HOME = Join-Path $RuntimeDir "avd"
 New-Item -ItemType Directory -Force -Path $env:ANDROID_AVD_HOME | Out-Null
 
-# 9. Install Emulator + Android 11 ARM-compatible Image
+# 9. Download Google Android Emulator + Android 11 ARM-Compatible System Image
 Write-Step "Accepting Android SDK licenses..."
 $yesLines = ("y`r`n" * 25)
 $yesLines | & $sdkManager "--sdk_root=$RuntimeDir" "--licenses" | Out-Null
 
-Write-Step "Downloading Emulator & Low-Spec ARM-Compatible Android 11 Image (~1.4 GB)..."
+Write-Step "Downloading Built-In Android Emulator & Android 11 System Image (~1.4 GB)..."
+Write-Host "    (No pre-installed emulator needed - downloading everything cleanly into $RuntimeDir)"
 & $sdkManager "--sdk_root=$RuntimeDir" "emulator" "system-images;android-30;google_apis_playstore;x86_64"
 if ($LASTEXITCODE -ne 0) {
-    throw "sdkmanager failed to install emulator/system-image."
+    throw "sdkmanager failed to download emulator/system-image. Check internet stability and retry."
 }
 
-if (-not $cs.HypervisorPresent) {
+$needAehd = -not $cs.HypervisorPresent
+$aehdSilent = ""
+if ($needAehd) {
+    & $sdkManager "--sdk_root=$RuntimeDir" "extras;google;Android_Emulator_Hypervisor_Driver" | Out-Null
+    $aehdSilent = Join-Path $RuntimeDir "extras\google\Android_Emulator_Hypervisor_Driver\silent_install.bat"
+    if (-not (Test-Path $aehdSilent)) { $needAehd = $false }
+}
+
+# 9b. Combine VC++ & AEHD Admin steps into a SINGLE UAC prompt on blank PCs
+if ($needVcRedist -or $needAehd) {
+    $adminScript = Join-Path $cacheDir "install_sys_prereqs.cmd"
+    $lines = @("@echo off")
+    if ($needVcRedist -and (Test-Path $vcExe)) {
+        $lines += "echo [*] Installing Microsoft Visual C++ x64 Runtime..."
+        $lines += "`"$vcExe`" /install /quiet /norestart"
+    }
+    if ($needAehd -and (Test-Path $aehdSilent)) {
+        $lines += "echo [*] Installing Android Emulator Hypervisor Driver..."
+        $lines += "call `"$aehdSilent`""
+    }
+    Set-Content -Path $adminScript -Value $lines -Encoding ASCII
+    Write-Step "Installing Windows runtime/hypervisor driver (click YES once if Windows asks Admin permission)..."
     try {
-        & $sdkManager "--sdk_root=$RuntimeDir" "extras;google;Android_Emulator_Hypervisor_Driver" | Out-Null
-        $aehdSilent = Join-Path $RuntimeDir "extras\google\Android_Emulator_Hypervisor_Driver\silent_install.bat"
-        if (Test-Path $aehdSilent) {
-            Write-Step "Installing Android Emulator Hypervisor Driver (Admin prompt may appear)..."
-            Start-Process "cmd.exe" -ArgumentList "/c `"$aehdSilent`"" -Verb RunAs -Wait -ErrorAction Stop
-        }
+        Start-Process "cmd.exe" -ArgumentList "/c `"$adminScript`"" -Verb RunAs -Wait -ErrorAction Stop
     } catch {
-        Write-Warn "AEHD driver install was skipped or declined."
+        Write-Warn "Admin permission skipped; continuing with available runtime."
     }
 }
 
-# Verify Emulator Hardware Acceleration (AEHD / WHPX) on brand-new PC
-$emuCheck = Join-Path $RuntimeDir "emulator\emulator-check.exe"
-if (Test-Path $emuCheck) {
-    $accelOut = (& $emuCheck accel 2>&1) -join "`n"
-    if ($LASTEXITCODE -ne 0) {
-        Write-Warn "Emulator hypervisor not active yet ($accelOut). Enabling Windows Hypervisor Platform..."
-        try {
-            Start-Process "dism.exe" -ArgumentList "/Online /Enable-Feature /FeatureName:HypervisorPlatform /All /NoRestart" -Verb RunAs -Wait -ErrorAction Stop
-        } catch {}
-        $null = (& $emuCheck accel 2>&1)
-        if ($LASTEXITCODE -ne 0) {
-            throw "Windows enabled Hypervisor/Virtualization support or requires UAC approval. Please RESTART the PC once (and verify BIOS VT-x/SVM is ON), then run this installer again."
-        }
-    }
-    Write-Ok "Hardware acceleration verified usable."
-}
-
-# 10. Create & Tune Low-Spec AVD
+# 10. Create & Tune Low-Spec AVD BEFORE acceleration verification so shortcut works cleanly
 Write-Step "Creating Low-Spec tuned AVD 'MovieBoxTV_LowSpec'..."
 "no" | & $avdManager create avd -n "MovieBoxTV_LowSpec" -k "system-images;android-30;google_apis_playstore;x86_64" -d "pixel_5" --force
 
@@ -300,7 +315,6 @@ if ($ramGB -le 5.5) {
 }
 
 $cfgPath = Join-Path $RuntimeDir "avd\MovieBoxTV_LowSpec.avd\config.ini"
-$cfgLines = if (Test-Path $cfgPath) { Get-Content $cfgPath } else { @() }
 $overrides = @{
     "abi.type"                        = "x86_64"
     "hw.cpu.arch"                     = "x86_64"
@@ -331,35 +345,67 @@ $overrides = @{
     "skin.name"                       = "${avdW}x${avdH}"
     "image.sysdir.1"                  = "system-images\android-30\google_apis_playstore\x86_64\"
 }
+Set-AvdConfigKeys $cfgPath $overrides
 
-$cfgMap = [ordered]@{}
-foreach ($line in $cfgLines) {
-    if ($line -match "^([^=]+)=(.*)$") { $cfgMap[$Matches[1].Trim()] = $Matches[2] }
-}
-foreach ($k in $overrides.Keys) { $cfgMap[$k] = $overrides[$k] }
-$outLines = foreach ($k in $cfgMap.Keys) { "$k=$($cfgMap[$k])" }
-Set-Content -Path $cfgPath -Value $outLines -Encoding ASCII
+# Create Desktop Icon NOW so even if a Windows Hypervisor reboot is needed, the icon is already on Desktop!
+& (Join-Path $RuntimeDir "Create_Desktop_Shortcuts.ps1") -AppDir $RuntimeDir -Mode Emulator -DesktopDir $DesktopDir
 
-# 11. Boot Once to Install MovieBox APK + Max Audio
-Write-Step "Booting Android TV runtime once to install MovieBox APK (~45-90s)..."
-$emuExe = Join-Path $RuntimeDir "emulator\emulator.exe"
-$emuProc = Start-Process $emuExe -ArgumentList "-avd MovieBoxTV_LowSpec -gpu auto -no-snapshot -no-boot-anim -no-metrics" -PassThru
-
-for ($i = 0; $i -lt 90; $i++) {
-    if ($emuProc.HasExited) {
-        throw "Android Emulator failed to start (code $($emuProc.ExitCode))."
+# Verify Emulator Hardware Acceleration (AEHD / WHPX) on brand-new PC
+$emuCheck = Join-Path $RuntimeDir "emulator\emulator-check.exe"
+if (Test-Path $emuCheck) {
+    $accelOut = (& $emuCheck accel 2>&1) -join "`n"
+    if ($LASTEXITCODE -ne 0) {
+        Write-Warn "Hypervisor not active yet. Enabling Windows Hypervisor Platform..."
+        try {
+            Start-Process "dism.exe" -ArgumentList "/Online /Enable-Feature /FeatureName:HypervisorPlatform /All /NoRestart" -Verb RunAs -Wait -ErrorAction Stop
+        } catch {}
+        $null = (& $emuCheck accel 2>&1)
+        if ($LASTEXITCODE -ne 0) {
+            if (Test-Path $cacheDir) { Remove-Item $cacheDir -Recurse -Force -ErrorAction SilentlyContinue }
+            Write-Host ""
+            Write-Host "==============================================================" -ForegroundColor Yellow
+            Write-Host "  ALMOST DONE! ONE PC RESTART NEEDED FOR HYPERVISOR" -ForegroundColor Yellow
+            Write-Host "==============================================================" -ForegroundColor Yellow
+            Write-Host "  Everything is downloaded & Desktop icon 'MovieBox TV' is created!"
+            Write-Host "  Restart PC once, then double-click 'MovieBox TV' on Desktop -"
+            Write-Host "  it will automatically finish installing & opening the app."
+            return
+        }
     }
-    & $adbExe start-server 2>$null | Out-Null
-    $booted = (& $adbExe shell getprop sys.boot_completed 2>$null) -join ""
-    if ($booted.Trim() -eq "1") { break }
-    Start-Sleep -Seconds 2
+    Write-Ok "Hardware acceleration verified usable."
 }
 
-if (((& $adbExe shell getprop sys.boot_completed 2>$null) -join "").Trim() -ne "1") {
-    throw "Emulator timed out booting."
+# 11. First Boot with Auto-Fallback GPU (-gpu auto -> swiftshader_indirect for weak GPUs)
+Write-Step "Booting Android runtime to install MovieBox APK (~45-90s first boot)..."
+$emuExe = Join-Path $RuntimeDir "emulator\emulator.exe"
+$bootSuccess = $false
+foreach ($gpuMode in @("auto", "swiftshader_indirect")) {
+    if ($gpuMode -eq "swiftshader_indirect") {
+        Write-Warn "GPU mode 'auto' failed on this PC - switching to compatible software renderer (swiftshader_indirect)..."
+        Set-AvdConfigKeys $cfgPath @{ "hw.gpu.mode" = "swiftshader_indirect" }
+    }
+    $emuProc = Start-Process $emuExe -ArgumentList "-avd MovieBoxTV_LowSpec -gpu $gpuMode -no-snapshot -no-boot-anim -no-metrics" -PassThru
+    for ($i = 0; $i -lt 90; $i++) {
+        if ($emuProc.HasExited) { break }
+        & $adbExe start-server 2>$null | Out-Null
+        $booted = (& $adbExe shell getprop sys.boot_completed 2>$null) -join ""
+        if ($booted.Trim() -eq "1") {
+            $bootSuccess = $true
+            break
+        }
+        Start-Sleep -Seconds 2
+    }
+    if ($bootSuccess) { break }
+    if ($emuProc -and -not $emuProc.HasExited) {
+        try { Stop-Process -Id $emuProc.Id -Force -ErrorAction SilentlyContinue } catch {}
+    }
 }
 
-Write-Step "Installing MovieBox APK & fixing audio volume..."
+if (-not $bootSuccess) {
+    throw "Android Emulator did not finish booting on first run. Restart PC once and double-click 'MovieBox TV' on Desktop."
+}
+
+Write-Step "Installing MovieBox APK & configuring max audio..."
 & $adbExe install -r "$apkPath"
 if ($LASTEXITCODE -ne 0) {
     throw "APK install failed for $apkPath"
@@ -372,9 +418,6 @@ if ($LASTEXITCODE -ne 0) {
 
 if (Test-Path $cacheDir) { Remove-Item $cacheDir -Recurse -Force -ErrorAction SilentlyContinue }
 
-# Create Single Desktop Icon: MovieBox TV.lnk
-& (Join-Path $RuntimeDir "Create_Desktop_Shortcuts.ps1") -AppDir $RuntimeDir -Mode Emulator -DesktopDir $DesktopDir
-
 if (-not $NoLaunch) {
     $pkgs = & $adbExe shell pm list packages com.community 2>$null
     $targetPkg = if ($pkgs -match "com\.community\.mbox\.tv") { "com.community.mbox.tv" } else { "com.community.oneroom" }
@@ -383,4 +426,4 @@ if (-not $NoLaunch) {
     $env:MOVIEBOX_ADB = $adbExe
     Start-Process $pyExe -ArgumentList "`"$(Join-Path $RuntimeDir 'moviebox_controller.py')`"" -WorkingDirectory $RuntimeDir
 }
-Write-Ok "Emulator setup finished!"
+Write-Ok "ALL DONE! Double-click 'MovieBox TV' on Desktop anytime."
