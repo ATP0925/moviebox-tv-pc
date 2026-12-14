@@ -290,8 +290,21 @@ if ($LASTEXITCODE -ne 0) {
 $needAehd = -not $cs.HypervisorPresent
 $aehdSilent = ""
 if ($needAehd) {
-    & $sdkManager "--sdk_root=$RuntimeDir" "extras;google;Android_Emulator_Hypervisor_Driver" | Out-Null
-    $aehdSilent = Join-Path $RuntimeDir "extras\google\Android_Emulator_Hypervisor_Driver\silent_install.bat"
+    $aehdDir = Join-Path $RuntimeDir "extras\google\Android_Emulator_Hypervisor_Driver"
+    $aehdSilent = Join-Path $aehdDir "silent_install.bat"
+    if (-not (Test-Path $aehdSilent)) {
+        & $sdkManager "--sdk_root=$RuntimeDir" "extras;google;Android_Emulator_Hypervisor_Driver" 2>$null | Out-Null
+    }
+    if (-not (Test-Path $aehdSilent)) {
+        try {
+            $aehdZip = Join-Path $cacheDir "aehd-windows.zip"
+            Download-FileSafe "https://github.com/google/android-emulator-hypervisor-driver/releases/download/v2.2/aehd-windows_v2_2_0.zip" $aehdZip
+            Write-Step "Extracting Google Android Emulator Hypervisor Driver (AEHD v2.2)..."
+            Expand-ZipFast $aehdZip $aehdDir
+        } catch {
+            Write-Warn "Could not download standalone AEHD driver; will use Windows Hypervisor Platform."
+        }
+    }
     if (-not (Test-Path $aehdSilent)) { $needAehd = $false }
 }
 
@@ -304,7 +317,7 @@ if ($needVcRedist -or $needAehd) {
         $lines += "`"$vcExe`" /install /quiet /norestart"
     }
     if ($needAehd -and (Test-Path $aehdSilent)) {
-        $lines += "echo [*] Installing Android Emulator Hypervisor Driver..."
+        $lines += "echo [*] Installing Android Emulator Hypervisor Driver (AEHD)..."
         $lines += "call `"$aehdSilent`""
     }
     Set-Content -Path $adminScript -Value $lines -Encoding ASCII
@@ -369,19 +382,21 @@ Set-AvdConfigKeys $cfgPath $overrides
 # Create Desktop Icon NOW so even if a Windows Hypervisor reboot is needed, the icon is already on Desktop!
 & (Join-Path $RuntimeDir "Create_Desktop_Shortcuts.ps1") -AppDir $RuntimeDir -Mode Emulator -DesktopDir $DesktopDir
 
-# Verify Emulator Hardware Acceleration (AEHD / WHPX) directly via Google's tool
+# Verify Emulator Hardware Acceleration (AEHD / WHPX) directly via Google's tool + systeminfo
 $emuCheck = Join-Path $RuntimeDir "emulator\emulator-check.exe"
 if (Test-Path $emuCheck) {
     $accelOut = (& $emuCheck accel 2>&1) -join "`n"
     if ($LASTEXITCODE -ne 0) {
-        if ($accelOut -match "VT.*disabled|SVM.*disabled|not enabled in BIOS|virtualization.*disabled") {
+        $sysInfoStr = (& systeminfo.exe 2>$null) -join "`n"
+        $biosVtOff = ($accelOut -match "VT.*disabled|SVM.*disabled|not enabled in BIOS|virtualization.*disabled") -or ($sysInfoStr -match "Virtualization Enabled In Firmware:\s*No")
+        if ($biosVtOff) {
             if (Test-Path $cacheDir) { Remove-Item $cacheDir -Recurse -Force -ErrorAction SilentlyContinue }
             Write-Host ""
             Write-Host "==============================================================" -ForegroundColor Yellow
             Write-Host "  ONE BIOS SETTING NEEDED: ENABLE VT-x / AMD SVM" -ForegroundColor Yellow
             Write-Host "==============================================================" -ForegroundColor Yellow
             Write-Host "  Everything is downloaded & Desktop icon 'MovieBox TV' is ready!"
-            Write-Host "  Google checked CPU hardware: Virtualization is OFF in BIOS."
+            Write-Host "  CPU Hardware Virtualization is OFF in BIOS."
             Write-Host "  1) Run: shutdown /r /fw /t 3   (or press F2 / F10 / Del on boot)"
             Write-Host "  2) Turn ON: Intel Virtualization Technology / VT-x / AMD SVM"
             Write-Host "  3) Save & Exit, then double-click 'MovieBox TV' on Desktop!"
@@ -395,16 +410,29 @@ if (Test-Path $emuCheck) {
         } catch {}
         $accelOut2 = (& $emuCheck accel 2>&1) -join "`n"
         if ($LASTEXITCODE -ne 0) {
+            $sysInfoStr2 = (& systeminfo.exe 2>$null) -join "`n"
+            $biosVtOff2 = ($accelOut2 -match "VT.*disabled|SVM.*disabled|not enabled in BIOS|virtualization.*disabled") -or ($sysInfoStr2 -match "Virtualization Enabled In Firmware:\s*No")
             if (Test-Path $cacheDir) { Remove-Item $cacheDir -Recurse -Force -ErrorAction SilentlyContinue }
             Write-Host ""
-            Write-Host "==============================================================" -ForegroundColor Yellow
-            Write-Host "  ALMOST DONE! ONE PC RESTART NEEDED FOR HYPERVISOR" -ForegroundColor Yellow
-            Write-Host "==============================================================" -ForegroundColor Yellow
-            Write-Host "  Everything is downloaded & Desktop icon 'MovieBox TV' is created!"
-            Write-Host "  Restart PC once, then double-click 'MovieBox TV' on Desktop -"
-            Write-Host "  it will automatically finish installing & opening the app."
+            if ($biosVtOff2) {
+                Write-Host "==============================================================" -ForegroundColor Yellow
+                Write-Host "  ONE BIOS SETTING NEEDED: ENABLE VT-x / AMD SVM" -ForegroundColor Yellow
+                Write-Host "==============================================================" -ForegroundColor Yellow
+                Write-Host "  Everything is downloaded & Desktop icon 'MovieBox TV' is ready!"
+                Write-Host "  CPU Virtualization (VT-x / AMD SVM) is OFF in BIOS."
+                Write-Host "  1) Run: shutdown /r /fw /t 3   (or press F2 / F10 / Del on boot)"
+                Write-Host "  2) Enable Intel Virtualization Technology / AMD SVM, Save & Exit"
+                Write-Host "  3) Double-click 'MovieBox TV' on Desktop!"
+            } else {
+                Write-Host "==============================================================" -ForegroundColor Yellow
+                Write-Host "  ALMOST DONE! ONE PC RESTART NEEDED FOR HYPERVISOR" -ForegroundColor Yellow
+                Write-Host "==============================================================" -ForegroundColor Yellow
+                Write-Host "  Everything is downloaded & Desktop icon 'MovieBox TV' is created!"
+                Write-Host "  Restart PC once, then double-click 'MovieBox TV' on Desktop -"
+                Write-Host "  it will automatically finish installing & opening the app."
+            }
             Write-Host "  [Details]: $accelOut2"
-            if (-not $NoLaunch) { Read-Host "Press Enter to close, then restart your PC" }
+            if (-not $NoLaunch) { Read-Host "Press Enter to close" }
             return
         }
     }
@@ -464,13 +492,28 @@ if (-not $bootSuccess) {
     throw "Android Emulator did not finish booting on first run. Restart PC once and double-click 'MovieBox TV' on Desktop."
 }
 
-Write-Step "Installing MovieBox APK, Ad-Block DNS, popunder guard & max audio..."
+Write-Step "Waiting for Android package & window services to settle..."
+for ($w = 0; $w -lt 20; $w++) {
+    $pkgSvc = (& $adbExe shell service check package 2>$null) -join ""
+    $winSvc = (& $adbExe shell service check window 2>$null) -join ""
+    if (($pkgSvc -match "found") -and ($winSvc -match "found")) { break }
+    Start-Sleep -Seconds 1
+}
+
+Write-Step "Installing MovieBox APK, Ad-Block DNS, popunder guard & landscape lock..."
 & $adbExe install -r "$apkPath"
 if ($LASTEXITCODE -ne 0) {
     throw "APK install failed for $apkPath"
 }
-& $adbExe shell pm disable-user --user 0 com.android.chrome 2>$null | Out-Null
-& $adbExe shell pm disable-user --user 0 org.chromium.webview_shell 2>$null | Out-Null
+$enabledPkgs = (& $adbExe shell pm list packages -e 2>$null) -join "`n"
+$didDisable = $false
+foreach ($bloatPkg in @("com.android.chrome", "org.chromium.webview_shell", "com.google.android.gms", "com.android.vending", "com.google.android.googlequicksearchbox")) {
+    if ($enabledPkgs -match [regex]::Escape($bloatPkg)) {
+        & $adbExe shell pm disable-user --user 0 $bloatPkg 2>$null | Out-Null
+        $didDisable = $true
+    }
+}
+if ($didDisable) { & $adbExe shell sync 2>$null | Out-Null }
 & $adbExe shell settings delete global http_proxy 2>$null | Out-Null
 $dotOpen = $false
 try {
@@ -488,8 +531,10 @@ if ($dotOpen) {
 & $adbExe shell cmd media_session volume --stream 3 --set 15 2>$null | Out-Null
 & $adbExe shell cmd media_session volume --stream 1 --set 15 2>$null | Out-Null
 & $adbExe shell settings put system volume_music_speaker 15 2>$null | Out-Null
+& $adbExe shell cmd window set-fix-to-user-rotation enabled 2>$null | Out-Null
+& $adbExe shell cmd window set-user-rotation lock 0 2>$null | Out-Null
 & $adbExe shell settings put system accelerometer_rotation 0 2>$null | Out-Null
-& $adbExe shell settings put system user_rotation 1 2>$null | Out-Null
+& $adbExe shell settings put system user_rotation 0 2>$null | Out-Null
 
 if (Test-Path $cacheDir) { Remove-Item $cacheDir -Recurse -Force -ErrorAction SilentlyContinue }
 
@@ -498,7 +543,7 @@ if (-not $NoLaunch) {
     $targetPkg = if ($pkgs -match "com\.community\.mbox\.tv") { "com.community.mbox.tv" } else { "com.community.oneroom" }
     Write-Ok "Launching $targetPkg (Ad-Block + Fullscreen + Audio Controller active)..."
     if ($targetPkg -eq "com.community.oneroom") {
-        & $adbExe shell am start -n "com.community.oneroom/com.community.oneroom.c.a" 2>$null | Out-Null
+        & $adbExe shell am start -W -n "com.community.oneroom/com.community.oneroom.c.a" 2>$null | Out-Null
     } else {
         & $adbExe shell monkey -p $targetPkg -c android.intent.category.LAUNCHER 1 2>$null | Out-Null
     }

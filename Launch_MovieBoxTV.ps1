@@ -153,6 +153,53 @@ if (-not $alreadyRunning) {
             }
         }
 
+        # Pre-check hardware acceleration cleanly so user gets actionable guidance instead of a generic crash popup
+        $emuCheck = Join-Path $RuntimeDir "emulator\emulator-check.exe"
+        if (Test-Path $emuCheck) {
+            $accelOut = (& $emuCheck accel 2>&1) -join "`n"
+            if ($LASTEXITCODE -ne 0) {
+                $sysInfoStr = (& systeminfo.exe 2>$null) -join "`n"
+                $biosVtOff = ($accelOut -match "VT.*disabled|SVM.*disabled|not enabled in BIOS|virtualization.*disabled") -or ($sysInfoStr -match "Virtualization Enabled In Firmware:\s*No")
+                if ($biosVtOff) {
+                    $biosMsg = "CPU Virtualization (Intel VT-x / AMD SVM) is OFF in your BIOS, so Android Emulator cannot start yet.`n`n" +
+                               "Steps:`n" +
+                               "1) Restart PC and enter BIOS (F2 / F10 / Del)`n" +
+                               "2) Turn ON: Intel Virtualization Technology (VT-x) or AMD SVM Mode`n" +
+                               "3) Save & Exit, then double-click 'MovieBox TV' again.`n`n" +
+                               "Click YES now to reboot straight into BIOS setup, or NO to do it manually."
+                    if ($Silent) {
+                        try {
+                            Add-Type -AssemblyName System.Windows.Forms
+                            $ans = [System.Windows.Forms.MessageBox]::Show($biosMsg, "MovieBox TV - Enable BIOS Virtualization", [System.Windows.Forms.MessageBoxButtons]::YesNo, [System.Windows.Forms.MessageBoxIcon]::Warning)
+                            if ($ans -eq [System.Windows.Forms.DialogResult]::Yes) {
+                                Start-Process "shutdown.exe" -ArgumentList "/r /fw /t 2" -Verb RunAs -ErrorAction SilentlyContinue
+                            }
+                        } catch {}
+                    } else {
+                        Write-Host "[!] $biosMsg" -ForegroundColor Yellow
+                        Read-Host "Press Enter to close"
+                    }
+                    exit 1
+                } else {
+                    $rebMsg = "Windows Hypervisor / AEHD driver is not active yet. One PC restart is needed before Android Emulator can start.`n`nClick YES to restart PC now, or NO to restart later."
+                    if ($Silent) {
+                        try {
+                            Add-Type -AssemblyName System.Windows.Forms
+                            $ans = [System.Windows.Forms.MessageBox]::Show($rebMsg, "MovieBox TV - Restart PC Once", [System.Windows.Forms.MessageBoxButtons]::YesNo, [System.Windows.Forms.MessageBoxIcon]::Information)
+                            if ($ans -eq [System.Windows.Forms.DialogResult]::Yes) {
+                                Start-Process "shutdown.exe" -ArgumentList "/r /t 2" -ErrorAction SilentlyContinue
+                            }
+                        } catch {}
+                    } else {
+                        Write-Host "[!] $rebMsg" -ForegroundColor Yellow
+                        Read-Host "Press Enter to close"
+                    }
+                    exit 1
+                }
+            }
+        }
+
+        $emuOutLog = Join-Path $RuntimeDir "emulator_launch_out.log"
         $emuErrLog = Join-Path $RuntimeDir "emulator_launch.log"
         Write-Host "[*] Launching Android TV Emulator ($TargetAvd)..." -ForegroundColor Cyan
 
@@ -166,7 +213,7 @@ if (-not $alreadyRunning) {
                 Write-Host "[!] Retrying with software GPU fallback ($gpuOverride)..." -ForegroundColor Yellow
             }
             $argList = @("-avd", $TargetAvd, "-gpu", $gpuOverride, "-dns-server", "94.140.14.14,94.140.15.15", "-no-snapshot", "-no-boot-anim", "-no-metrics") + $ProxyArgs
-            $emuProc = Start-Process $EmuExe -ArgumentList $argList -RedirectStandardError $emuErrLog -PassThru
+            $emuProc = Start-Process $EmuExe -ArgumentList $argList -RedirectStandardOutput $emuOutLog -RedirectStandardError $emuErrLog -PassThru
             Start-Sleep -Seconds 5
             if (-not $emuProc.HasExited) {
                 $launchedOk = $true
@@ -182,8 +229,11 @@ if (-not $alreadyRunning) {
         }
 
         if (-not $launchedOk) {
-            $errHint = if (Test-Path $emuErrLog) { ((Get-Content $emuErrLog -Tail 6) -join "`n") } else { "Emulator exited immediately." }
-            Show-UserError "MovieBox TV Emulator Error" "Emulator failed to start.`n`n$errHint`n`nIf BIOS VT-x was just enabled, restart PC once."
+            $outHints = if (Test-Path $emuOutLog) { (Get-Content $emuOutLog -ErrorAction SilentlyContinue | Select-String "ERROR|FAIL|accel|VT-x|SVM" | Select-Object -Last 5) -join "`n" } else { "" }
+            $errHints = if (Test-Path $emuErrLog) { ((Get-Content $emuErrLog -Tail 5 -ErrorAction SilentlyContinue) -join "`n").Trim() } else { "" }
+            $errHint = @($outHints, $errHints) | Where-Object { -not [string]::IsNullOrWhiteSpace($_) } | Select-Object -First 1
+            if (-not $errHint) { $errHint = "Emulator exited immediately. Check if BIOS Virtualization (VT-x/SVM) is ON or restart PC once." }
+            Show-UserError "MovieBox TV Emulator Error" "Emulator failed to start.`n`n$errHint"
             exit 1
         }
     }
@@ -206,6 +256,14 @@ if (-not $alreadyRunning) {
         exit 1
     }
 
+    # 5b. Wait for Android PackageManager & WindowManager to settle before installing/locking orientation
+    for ($w = 0; $w -lt 20; $w++) {
+        $pkgSvc = (& $AdbExe shell service check package 2>$null) -join ""
+        $winSvc = (& $AdbExe shell service check window 2>$null) -join ""
+        if (($pkgSvc -match "found") -and ($winSvc -match "found")) { break }
+        Start-Sleep -Seconds 1
+    }
+
     # 6. Auto-resume APK install if missing
     $pkgs = (& $AdbExe shell pm list packages com.community 2>$null) -join "`n"
     if ($pkgs -notmatch "com\.community") {
@@ -213,12 +271,23 @@ if (-not $alreadyRunning) {
         if ($apkCand) {
             Write-Host "[*] Installing MovieBox APK..." -ForegroundColor Cyan
             & $AdbExe install -r "$apkCand" | Out-Null
+            if ($LASTEXITCODE -ne 0) {
+                Start-Sleep -Seconds 3
+                & $AdbExe install -r "$apkCand" | Out-Null
+            }
         }
     }
 
-    # 7. Apply AdGuard Private DNS + disable popunder browser handlers + clean stale proxy DB + max volume + landscape
-    & $AdbExe shell pm disable-user --user 0 com.android.chrome 2>$null | Out-Null
-    & $AdbExe shell pm disable-user --user 0 org.chromium.webview_shell 2>$null | Out-Null
+    # 7. Apply AdGuard Private DNS + disable popunder browser & crashing GMS/PlayStore bloat once if enabled + max volume
+    $enabledPkgs = (& $AdbExe shell pm list packages -e 2>$null) -join "`n"
+    $didDisable = $false
+    foreach ($bloatPkg in @("com.android.chrome", "org.chromium.webview_shell", "com.google.android.gms", "com.android.vending", "com.google.android.googlequicksearchbox")) {
+        if ($enabledPkgs -match [regex]::Escape($bloatPkg)) {
+            & $AdbExe shell pm disable-user --user 0 $bloatPkg 2>$null | Out-Null
+            $didDisable = $true
+        }
+    }
+    if ($didDisable) { & $AdbExe shell sync 2>$null | Out-Null }
     & $AdbExe shell settings delete global http_proxy 2>$null | Out-Null
     if (Test-PortOpen "dns.adguard-dns.com" 853 1500) {
         & $AdbExe shell settings put global private_dns_mode hostname 2>$null | Out-Null
@@ -229,12 +298,20 @@ if (-not $alreadyRunning) {
     & $AdbExe shell cmd media_session volume --stream 3 --set 15 2>$null | Out-Null
     & $AdbExe shell cmd media_session volume --stream 1 --set 15 2>$null | Out-Null
     & $AdbExe shell settings put system volume_music_speaker 15 2>$null | Out-Null
-    & $AdbExe shell settings put system accelerometer_rotation 0 2>$null | Out-Null
-    & $AdbExe shell settings put system user_rotation 1 2>$null | Out-Null
 }
 
-# 8. Launch MovieBox App cleanly
+# 7b. Always lock Android to upright Landscape (ROTATION_0) and ignore portrait orientation requests
+& $AdbExe shell cmd window set-fix-to-user-rotation enabled 2>$null | Out-Null
+& $AdbExe shell cmd window set-user-rotation lock 0 2>$null | Out-Null
+& $AdbExe shell settings put system accelerometer_rotation 0 2>$null | Out-Null
+& $AdbExe shell settings put system user_rotation 0 2>$null | Out-Null
+
+# 8. Launch MovieBox App cleanly and verify it stays focused
 $pkgsNow = (& $AdbExe shell pm list packages com.community 2>$null) -join "`n"
+if ($pkgsNow -notmatch "com\.community") {
+    Show-UserError "MovieBox TV" "MovieBox app is not installed inside emulator. Check internet and double-click MovieBox TV again, or re-run installer."
+    exit 1
+}
 $targetPkg = if ($pkgsNow -match "com\.community\.mbox\.tv") { "com.community.mbox.tv" } else { "com.community.oneroom" }
 
 Write-Host "[*] Launching $targetPkg ..." -ForegroundColor Cyan
@@ -243,11 +320,27 @@ if ($alreadyRunning) {
     Start-Sleep -Milliseconds 400
 }
 
-if ($targetPkg -eq "com.community.oneroom") {
-    & $AdbExe shell am start -n "com.community.oneroom/com.community.oneroom.c.a" 2>$null | Out-Null
-}
-$topFocus = (& $AdbExe shell dumpsys window 2>$null | Select-String "mCurrentFocus|mFocusedApp") -join "`n"
-if ($topFocus -notmatch [regex]::Escape($targetPkg)) {
+for ($attempt = 0; $attempt -lt 3; $attempt++) {
+    if ($targetPkg -eq "com.community.oneroom") {
+        & $AdbExe shell am start -W -n "com.community.oneroom/com.community.oneroom.c.a" 2>$null | Out-Null
+    } else {
+        & $AdbExe shell monkey -p $targetPkg -c android.intent.category.LAUNCHER 1 2>$null | Out-Null
+    }
+    $focusedOk = $false
+    for ($chk = 0; $chk -lt 10; $chk++) {
+        Start-Sleep -Seconds 1
+        $winDump = (& $AdbExe shell dumpsys window 2>$null | Select-String "mCurrentFocus|mFocusedApp|mRotation=") -join "`n"
+        if ($winDump -match "mRotation=[^0]") {
+            & $AdbExe shell cmd window set-fix-to-user-rotation enabled 2>$null | Out-Null
+            & $AdbExe shell cmd window set-user-rotation lock 0 2>$null | Out-Null
+            & $AdbExe shell settings put system user_rotation 0 2>$null | Out-Null
+        }
+        if ($winDump -match [regex]::Escape($targetPkg)) {
+            $focusedOk = $true
+            if ($chk -ge 2 -and ($winDump -match "mCurrentFocus=.*" + [regex]::Escape($targetPkg))) { break }
+        }
+    }
+    if ($focusedOk) { break }
     & $AdbExe shell monkey -p $targetPkg -c android.intent.category.LAUNCHER 1 2>$null | Out-Null
 }
 

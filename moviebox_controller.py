@@ -14,6 +14,7 @@ MovieBoxTV PC — Intelligent Keyboard, Mouse, Ad-Blocker & Fullscreen Controlle
 import ctypes
 from ctypes import wintypes
 import os
+import re
 import shutil
 import socket
 import subprocess
@@ -552,31 +553,33 @@ class MovieBoxController:
     def is_emulator_hwnd(self, hwnd):
         if not hwnd or not user32.IsWindow(hwnd):
             return False
-        
-        # Check window text
+
+        cls_buff = ctypes.create_unicode_buffer(256)
+        user32.GetClassNameW(hwnd, cls_buff, 256)
+        cls_name = cls_buff.value.lower()
+        # Exclude Qt floating toolbar windows (Qt653QWindowToolSaveBits)
+        if "tool" in cls_name:
+            return False
+
         length = user32.GetWindowTextLengthW(hwnd)
+        title = ""
         if length > 0:
             buff = ctypes.create_unicode_buffer(length + 1)
             user32.GetWindowTextW(hwnd, buff, length + 1)
             title = buff.value.lower()
-            if "moviebox" in title or ("android emulator" in title and ("5554" in title or "moviebox" in title)) or "qemu" in title or "ldplayer" in title or "memu" in title:
+
+        if "moviebox" in title or ("android emulator" in title and "5554" in title) or "ldplayer" in title or "memu" in title:
+            rect = RECT()
+            user32.GetWindowRect(hwnd, ctypes.byref(rect))
+            if (rect.right - rect.left) >= 300 and (rect.bottom - rect.top) >= 200:
                 return True
-        
-        # Check window class name (Qt6 or Qt5)
-        cls_buff = ctypes.create_unicode_buffer(256)
-        user32.GetClassNameW(hwnd, cls_buff, 256)
-        cls_name = cls_buff.value.lower()
-        if "qt6" in cls_name or "qt5" in cls_name or "qwindowicon" in cls_name or "qemu" in cls_name:
-            return True
 
         return False
 
     def get_emulator_window(self):
-        # 1. Check if cached hwnd is still valid
         if self.cached_emulator_hwnd and self.is_emulator_hwnd(self.cached_emulator_hwnd):
             return self.cached_emulator_hwnd
 
-        # 2. Check current foreground window
         fg = user32.GetForegroundWindow()
         if fg:
             root = user32.GetAncestor(fg, GA_ROOT)
@@ -585,24 +588,11 @@ class MovieBoxController:
                 self.cached_emulator_hwnd = target
                 return target
 
-        # 3. Direct title search
-        h = user32.FindWindowW(None, "Android Emulator - MovieBoxTV_PC:5554")
-        if h and user32.IsWindowVisible(h):
-            self.cached_emulator_hwnd = h
-            return h
-
-        # 4. Search via EnumWindows
         found = []
         def enum_cb(h, lp):
-            if user32.IsWindowVisible(h):
-                l = user32.GetWindowTextLengthW(h)
-                if l > 0:
-                    b = ctypes.create_unicode_buffer(l + 1)
-                    user32.GetWindowTextW(h, b, l + 1)
-                    t = b.value.lower()
-                    if "moviebox" in t or ("android emulator" in t and "5554" in t):
-                        found.append(h)
-                        return False
+            if user32.IsWindowVisible(h) and self.is_emulator_hwnd(h):
+                found.append(h)
+                return False
             return True
 
         user32.EnumWindows(WNDENUMPROC(enum_cb), 0)
@@ -610,14 +600,7 @@ class MovieBoxController:
             self.cached_emulator_hwnd = found[0]
             return found[0]
 
-        # 5. Try FindWindow with Qt6 class
-        for cls in ["Qt653QWindowIcon", "Qt6QWindowIcon", "Qt5QWindowIcon"]:
-            h = user32.FindWindowW(cls, None)
-            if h and user32.IsWindowVisible(h):
-                self.cached_emulator_hwnd = h
-                return h
-
-        return self.cached_emulator_hwnd
+        return None
 
     def find_toolbars(self):
         """Finds any detached or docked emulator tool windows (Qt653QWindowToolSaveBits)."""
@@ -634,64 +617,76 @@ class MovieBoxController:
         self.toolbar_hwnds = toolbars
         return toolbars
 
+    def enter_fullscreen(self, hwnd=None):
+        if not hwnd:
+            hwnd = self.get_emulator_window()
+        if not hwnd:
+            return False
+
+        screen_w = user32.GetSystemMetrics(0)
+        screen_h = user32.GetSystemMetrics(1)
+        cur_style = user32.GetWindowLongW(hwnd, GWL_STYLE)
+        rect = RECT()
+        user32.GetWindowRect(hwnd, ctypes.byref(rect))
+        cur_w = rect.right - rect.left
+        cur_h = rect.bottom - rect.top
+        is_borderless = (cur_style & WS_POPUP) and not (cur_style & WS_CAPTION)
+        if is_borderless and cur_w >= (screen_w - 4) and cur_h >= (screen_h - 4):
+            self.fullscreen = True
+            return True
+
+        self.find_toolbars()
+        if cur_style & WS_CAPTION:
+            self.saved_rect = rect
+            self.saved_style = cur_style
+
+        for tb in self.toolbar_hwnds:
+            user32.ShowWindow(tb, SW_HIDE)
+
+        if cur_style & WS_CAPTION:
+            new_style = cur_style & ~(WS_CAPTION | WS_THICKFRAME | WS_MINIMIZEBOX | WS_MAXIMIZEBOX | WS_SYSMENU)
+            new_style |= WS_POPUP | WS_VISIBLE
+            user32.SetWindowLongW(hwnd, GWL_STYLE, new_style)
+        user32.ShowWindow(hwnd, SW_RESTORE)
+        user32.SetWindowPos(hwnd, HWND_TOP, 0, 0, screen_w, screen_h, SWP_FRAMECHANGED | SWP_SHOWWINDOW)
+        user32.SetForegroundWindow(hwnd)
+        time.sleep(0.15)
+        user32.GetWindowRect(hwnd, ctypes.byref(rect))
+        log(f"[+] Fullscreen ACTIVATED ({rect.right - rect.left}x{rect.bottom - rect.top} on {screen_w}x{screen_h} PC Screen).")
+        self.fullscreen = True
+        return True
+
+    def exit_fullscreen(self, hwnd=None):
+        if not hwnd:
+            hwnd = self.get_emulator_window()
+        if not hwnd:
+            return
+        self.find_toolbars()
+        cur_style = user32.GetWindowLongW(hwnd, GWL_STYLE)
+        restored_style = (cur_style & ~WS_POPUP) | WS_CAPTION | WS_THICKFRAME | WS_MINIMIZEBOX | WS_MAXIMIZEBOX | WS_SYSMENU | WS_VISIBLE
+        user32.SetWindowLongW(hwnd, GWL_STYLE, restored_style)
+        user32.ShowWindow(hwnd, SW_RESTORE)
+        w = self.saved_rect.right - self.saved_rect.left if self.saved_rect else 1280
+        h = self.saved_rect.bottom - self.saved_rect.top if self.saved_rect else 720
+        x = self.saved_rect.left if self.saved_rect else 100
+        y = self.saved_rect.top if self.saved_rect else 60
+        user32.SetWindowPos(hwnd, HWND_TOP, x, y, w, h, SWP_FRAMECHANGED | SWP_SHOWWINDOW)
+        for tb in self.toolbar_hwnds:
+            user32.ShowWindow(tb, SW_SHOW)
+        user32.SetForegroundWindow(hwnd)
+        self.fullscreen = False
+        log("[+] Windowed mode RESTORED.")
+
     def toggle_fullscreen(self, hwnd=None):
         if not hwnd:
             hwnd = self.get_emulator_window()
         if not hwnd:
             log("[-] Emulator window not detected for fullscreen toggle.")
             return
-
-        screen_w = user32.GetSystemMetrics(0)
-        screen_h = user32.GetSystemMetrics(1)
-
-        cur_style = user32.GetWindowLongW(hwnd, GWL_STYLE)
-        is_borderless = (cur_style & WS_POPUP) and not (cur_style & WS_CAPTION)
-
-        self.find_toolbars()
-
-        if not is_borderless:
-            # Entering Fullscreen
-            rect = RECT()
-            user32.GetWindowRect(hwnd, ctypes.byref(rect))
-            self.saved_rect = rect
-            self.saved_style = cur_style
-
-            # Hide toolbars
-            for tb in self.toolbar_hwnds:
-                user32.ShowWindow(tb, SW_HIDE)
-
-            # Strip caption & frame
-            new_style = cur_style & ~(WS_CAPTION | WS_THICKFRAME | WS_MINIMIZEBOX | WS_MAXIMIZEBOX | WS_SYSMENU)
-            new_style |= WS_POPUP | WS_VISIBLE
-            user32.SetWindowLongW(hwnd, GWL_STYLE, new_style)
-
-            # Cover full primary screen
-            user32.SetWindowPos(hwnd, HWND_TOP, 0, 0, screen_w, screen_h, SWP_FRAMECHANGED | SWP_SHOWWINDOW)
-            user32.ShowWindow(hwnd, SW_MAXIMIZE)
-            user32.SetForegroundWindow(hwnd)
-
-            self.fullscreen = True
-            log(f"[+] Fullscreen ACTIVATED ({screen_w}x{screen_h} 100% PC Screen utilization).")
+        if not self.fullscreen:
+            self.enter_fullscreen(hwnd)
         else:
-            # Exiting Fullscreen (Restoring windowed mode)
-            restored_style = (cur_style & ~WS_POPUP) | WS_CAPTION | WS_THICKFRAME | WS_MINIMIZEBOX | WS_MAXIMIZEBOX | WS_SYSMENU | WS_VISIBLE
-            user32.SetWindowLongW(hwnd, GWL_STYLE, restored_style)
-
-            user32.ShowWindow(hwnd, SW_RESTORE)
-
-            w = self.saved_rect.right - self.saved_rect.left if self.saved_rect else 1366
-            h = self.saved_rect.bottom - self.saved_rect.top if self.saved_rect else 820
-            x = self.saved_rect.left if self.saved_rect else 100
-            y = self.saved_rect.top if self.saved_rect else 60
-            user32.SetWindowPos(hwnd, HWND_TOP, x, y, w, h, SWP_FRAMECHANGED | SWP_SHOWWINDOW)
-
-            # Show toolbars
-            for tb in self.toolbar_hwnds:
-                user32.ShowWindow(tb, SW_SHOW)
-
-            user32.SetForegroundWindow(hwnd)
-            self.fullscreen = False
-            log("[+] Windowed mode RESTORED.")
+            self.exit_fullscreen(hwnd)
 
     def is_key_down(self, vk):
         return (user32.GetAsyncKeyState(vk) & 0x8000) != 0
@@ -866,18 +861,122 @@ class MovieBoxController:
             user32.TranslateMessage(ctypes.byref(msg))
             user32.DispatchMessageW(ctypes.byref(msg))
 
+    def _adb_quick(self, args, timeout=4):
+        try:
+            res = subprocess.run(
+                [ADB_PATH] + args,
+                capture_output=True,
+                text=True,
+                timeout=timeout,
+                creationflags=0x08000000
+            )
+            return (res.stdout or "") + "\n" + (res.stderr or "")
+        except Exception:
+            return ""
+
+    def _lock_landscape(self):
+        self._adb_quick(["shell", "cmd window set-fix-to-user-rotation enabled; cmd window set-user-rotation lock 0; settings put system accelerometer_rotation 0; settings put system user_rotation 0"])
+
+    def _launch_moviebox_in_android(self):
+        pkgs = self._adb_quick(["shell", "pm", "list", "packages", "com.community"])
+        target_pkg = "com.community.mbox.tv" if "com.community.mbox.tv" in pkgs else ("com.community.oneroom" if "com.community.oneroom" in pkgs else "")
+        if not target_pkg:
+            return False
+        self._lock_landscape()
+        self._adb_quick(["shell", "cmd media_session volume --stream 3 --set 15; settings put system volume_music_speaker 15"])
+        if target_pkg == "com.community.oneroom":
+            self._adb_quick(["shell", "am", "start", "-W", "-n", "com.community.oneroom/com.community.oneroom.c.a"], timeout=8)
+        else:
+            self._adb_quick(["shell", "monkey", "-p", target_pkg, "-c", "android.intent.category.LAUNCHER", "1"], timeout=8)
+        return True
+
     def auto_fullscreen_worker(self):
-        """Automatically expands MovieBoxTV to fullscreen once Android app is ready."""
-        time.sleep(3.0)
-        for _ in range(15):
+        """Waits until emulator boots & stabilizes its display, then locks 100% fullscreen cleanly."""
+        boot_seen = False
+        for _ in range(90):
             if not self.running:
                 break
             hwnd = self.get_emulator_window()
-            if hwnd:
-                log("[*] Auto-engaging 100% Fullscreen for full PC screen utilization...")
-                self.toggle_fullscreen(hwnd)
-                break
+            if hwnd and not boot_seen:
+                out = self._adb_quick(["shell", "getprop", "sys.boot_completed"], timeout=3)
+                if out.strip() == "1":
+                    boot_seen = True
+                    time.sleep(3.5)
+                    log("[*] Auto-engaging 100% Fullscreen for full PC screen utilization...")
+                    self.enter_fullscreen(hwnd)
+                    time.sleep(2.5)
+                    self.enter_fullscreen(hwnd)
+                    break
             time.sleep(1.0)
+
+    def app_watchdog_worker(self):
+        """Guards upright landscape orientation and recovers MovieBox if Android system_server soft-reboots."""
+        boot_seen = False
+        last_ss_pid = None
+        seen_moviebox = False
+        launcher_streak = 0
+        while self.running:
+            time.sleep(3.0)
+            if not boot_seen:
+                out = self._adb_quick(["shell", "getprop", "sys.boot_completed"], timeout=3)
+                if out.strip() == "1":
+                    boot_seen = True
+                    ss_init = self._adb_quick(["shell", "pidof", "system_server"], timeout=3).strip()
+                    last_ss_pid = ss_init if ss_init.isdigit() else None
+                    self._lock_landscape()
+                    time.sleep(6.0)
+                continue
+
+            ss_pid = self._adb_quick(["shell", "pidof", "system_server"], timeout=3).strip()
+            if not ss_pid.isdigit():
+                continue
+
+            win_out = self._adb_quick(["shell", "dumpsys", "window"], timeout=4)
+            if "Can't find service: window" in win_out:
+                continue
+
+            # Guard against sideways/upside-down rotation
+            if re.search(r"\bmRotation=[123]\b", win_out) or re.search(r"\bmRotation=ROTATION_(90|180|270)\b", win_out):
+                log("[!] Display rotation drifted from landscape; re-locking ROTATION_0...")
+                self._lock_landscape()
+
+            if last_ss_pid and ss_pid != last_ss_pid:
+                log(f"[!] Android system_server restarted ({last_ss_pid} -> {ss_pid}); waiting for services & relaunching MovieBox...")
+                last_ss_pid = ss_pid
+                for _ in range(15):
+                    svc = self._adb_quick(["shell", "service", "check", "window"], timeout=3)
+                    pkg_svc = self._adb_quick(["shell", "service", "check", "package"], timeout=3)
+                    if "found" in svc and "found" in pkg_svc:
+                        break
+                    time.sleep(1.5)
+                self._launch_moviebox_in_android()
+                self.start_adb_shell()
+                hwnd = self.get_emulator_window()
+                if hwnd and self.fullscreen:
+                    self.enter_fullscreen(hwnd)
+                launcher_streak = 0
+                continue
+
+            # Keep fullscreen locked if Qt Emulator resets its geometry on display reconfig
+            if self.fullscreen:
+                hwnd = self.get_emulator_window()
+                if hwnd:
+                    self.enter_fullscreen(hwnd)
+
+            last_ss_pid = ss_pid
+            in_moviebox = ("com.community.oneroom" in win_out) or ("com.community.mbox.tv" in win_out)
+            if in_moviebox:
+                seen_moviebox = True
+                launcher_streak = 0
+            elif "NexusLauncherActivity" in win_out or "Launcher" in win_out or "mCurrentFocus=null" in win_out:
+                launcher_streak += 1
+                # Auto-launch if MovieBox never came up OR crashed cleanly back to launcher while no other app opened
+                if (not seen_moviebox and launcher_streak >= 2) or (seen_moviebox and launcher_streak >= 3):
+                    mb_pid = self._adb_quick(["shell", "pidof", "com.community.oneroom"], timeout=3).strip()
+                    if not mb_pid:
+                        log("[*] MovieBox not active in foreground; launching MovieBox cleanly...")
+                        self._launch_moviebox_in_android()
+                    launcher_streak = 0
 
     def monitor_qemu_lifecycle(self):
         """Monitors emulator process and terminates gracefully when closed."""
@@ -936,6 +1035,9 @@ class MovieBoxController:
 
         t_auto = threading.Thread(target=self.auto_fullscreen_worker, daemon=True)
         t_auto.start()
+
+        t_watch = threading.Thread(target=self.app_watchdog_worker, daemon=True)
+        t_watch.start()
 
         t_mon = threading.Thread(target=self.monitor_qemu_lifecycle, daemon=True)
         t_mon.start()
