@@ -14,7 +14,19 @@ function Ensure-WritableInstallDir {
         New-Item -ItemType Directory -Force -Path $InstallDir | Out-Null
         return $InstallDir
     }
-    foreach ($candidate in @("C:\MovieBoxTV", (Join-Path $env:LOCALAPPDATA "MovieBoxTV"))) {
+    $candidates = @()
+    # Prefer C:\MovieBoxTV if >= 8 GB free, otherwise check D:, E:, etc. fixed drives with >= 8 GB free
+    foreach ($letter in @("C", "D", "E", "F")) {
+        $drv = Get-PSDrive -Name $letter -ErrorAction SilentlyContinue
+        if ($drv -and $drv.Free -ge 8GB) {
+            $candidates += "${letter}:\MovieBoxTV"
+        }
+    }
+    $candidates += "C:\MovieBoxTV"
+    $candidates += (Join-Path $env:LOCALAPPDATA "MovieBoxTV")
+    $candidates = $candidates | Select-Object -Unique
+
+    foreach ($candidate in $candidates) {
         try {
             New-Item -ItemType Directory -Force -Path $candidate | Out-Null
             $probe = Join-Path $candidate ".write_test"
@@ -29,43 +41,62 @@ function Ensure-WritableInstallDir {
 function Download-RepoFile($FileName, $DestDir) {
     $url = "$RepoRaw/$FileName"
     $dest = Join-Path $DestDir $FileName
+    $part = "$dest.part"
     try {
-        Invoke-WebRequest -Uri $url -OutFile $dest -UseBasicParsing -TimeoutSec 45
-        if ((Test-Path $dest) -and ((Get-Item $dest).Length -gt 0)) { return }
+        Invoke-WebRequest -Uri $url -OutFile $part -UseBasicParsing -TimeoutSec 45
+        if ((Test-Path $part) -and ((Get-Item $part).Length -gt 0)) {
+            Move-Item $part $dest -Force
+            return
+        }
     } catch {}
-    & curl.exe -fL --retry 2 --connect-timeout 20 "$url" -o "$dest"
+    & curl.exe -fL --retry 2 --connect-timeout 20 "$url" -o "$part"
     if ($LASTEXITCODE -ne 0) {
-        & curl.exe -fLk --retry 2 --connect-timeout 20 "$url" -o "$dest"
+        & curl.exe -fLk --retry 2 --connect-timeout 20 "$url" -o "$part"
         if ($LASTEXITCODE -ne 0) {
+            Remove-Item $part -Force -ErrorAction SilentlyContinue
             throw "Failed to download $FileName from $url"
         }
     }
+    Move-Item $part $dest -Force
 }
 
-Write-Host ""
-Write-Host "==============================================================" -ForegroundColor Cyan
-Write-Host "  MovieBox TV (Emulator) - One-Click PC Installer" -ForegroundColor Cyan
-Write-Host "==============================================================" -ForegroundColor Cyan
+try {
+    Write-Host ""
+    Write-Host "==============================================================" -ForegroundColor Cyan
+    Write-Host "  MovieBox TV (Emulator) - One-Click PC Installer" -ForegroundColor Cyan
+    Write-Host "==============================================================" -ForegroundColor Cyan
 
-$targetDir = Ensure-WritableInstallDir
-Write-Host "[1/3] Downloading MovieBox TV Emulator scripts to $targetDir ..." -ForegroundColor Cyan
+    $targetDir = Ensure-WritableInstallDir
+    Write-Host "[1/3] Downloading MovieBox TV Emulator scripts to $targetDir ..." -ForegroundColor Cyan
 
-$kitFiles = @(
-    "Setup_LowSpec_Emulator.ps1",
-    "Launch_MovieBoxTV_Emulator.bat",
-    "Launch_MovieBoxTV_Silent.vbs",
-    "Clear_MovieBox_History.bat",
-    "Create_Desktop_Shortcuts.ps1",
-    "moviebox_controller.py",
-    "moviebox.ico"
-)
+    $kitFiles = @(
+        "Setup_LowSpec_Emulator.ps1",
+        "Launch_MovieBoxTV_Emulator.bat",
+        "Launch_MovieBoxTV_Silent.vbs",
+        "Clear_MovieBox_History.bat",
+        "Create_Desktop_Shortcuts.ps1",
+        "moviebox_controller.py",
+        "moviebox.ico"
+    )
 
-foreach ($f in $kitFiles) {
-    Download-RepoFile $f $targetDir
+    foreach ($f in $kitFiles) {
+        Download-RepoFile $f $targetDir
+    }
+
+    Write-Host "[2/3] Configuring Built-In Android Emulator + MovieBox APK..." -ForegroundColor Cyan
+    $setupScript = Join-Path $targetDir "Setup_LowSpec_Emulator.ps1"
+    & $setupScript -KitDir $targetDir -RuntimeDir $targetDir -DesktopDir $DesktopDir -Auto -NoLaunch:$NoLaunch
+
+    Write-Host "[3/3] Setup complete! Desktop shortcut 'MovieBox TV' is ready." -ForegroundColor Green
+    if (-not $NoLaunch) {
+        Write-Host ""
+        Start-Sleep -Seconds 3
+    }
+} catch {
+    Write-Host ""
+    Write-Host "[ERROR] $($_.Exception.Message)" -ForegroundColor Red
+    if (-not $NoLaunch) {
+        Read-Host "Press Enter to close this window"
+    }
+    throw
 }
-
-Write-Host "[2/3] Configuring Low-Spec Android Runtime + MovieBox APK..." -ForegroundColor Cyan
-$setupScript = Join-Path $targetDir "Setup_LowSpec_Emulator.ps1"
-& $setupScript -KitDir $targetDir -RuntimeDir $targetDir -DesktopDir $DesktopDir -Auto -NoLaunch:$NoLaunch
-
-Write-Host "[3/3] Setup complete! Desktop shortcut 'MovieBox TV' is ready." -ForegroundColor Green

@@ -16,24 +16,36 @@ function Write-Warn($msg) { Write-Host "[!] $msg" -ForegroundColor Yellow }
 
 function Download-FileSafe($Url, $OutFile) {
     if ((Test-Path $OutFile) -and ((Get-Item $OutFile).Length -gt 10240)) {
-        Write-Ok "Already downloaded: $(Split-Path $OutFile -Leaf)"
+        Write-Ok "Already ready: $(Split-Path $OutFile -Leaf)"
         return
     }
     Write-Step "Downloading $(Split-Path $OutFile -Leaf)..."
+    $partFile = "$OutFile.part"
+    Remove-Item $partFile -Force -ErrorAction SilentlyContinue
     $curlExe = "$env:SystemRoot\System32\curl.exe"
     if (Test-Path $curlExe) {
-        & $curlExe -fL --retry 2 --connect-timeout 25 "$Url" -o "$OutFile"
-        if ($LASTEXITCODE -eq 0) { return }
+        & $curlExe -fL --retry 2 --connect-timeout 25 "$Url" -o "$partFile"
+        if ($LASTEXITCODE -eq 0 -and (Test-Path $partFile) -and ((Get-Item $partFile).Length -gt 10240)) {
+            Move-Item $partFile $OutFile -Force
+            return
+        }
         Write-Warn "Retrying download..."
-        & $curlExe -fLk --retry 2 --connect-timeout 25 "$Url" -o "$OutFile"
-        if ($LASTEXITCODE -eq 0) { return }
+        & $curlExe -fLk --retry 2 --connect-timeout 25 "$Url" -o "$partFile"
+        if ($LASTEXITCODE -eq 0 -and (Test-Path $partFile) -and ((Get-Item $partFile).Length -gt 10240)) {
+            Move-Item $partFile $OutFile -Force
+            return
+        }
     }
     try {
         [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12 -bor 3072
         $wc = New-Object System.Net.WebClient
-        $wc.DownloadFile($Url, $OutFile)
-        if ((Test-Path $OutFile) -and ((Get-Item $OutFile).Length -gt 10240)) { return }
+        $wc.DownloadFile($Url, $partFile)
+        if ((Test-Path $partFile) -and ((Get-Item $partFile).Length -gt 10240)) {
+            Move-Item $partFile $OutFile -Force
+            return
+        }
     } catch {}
+    Remove-Item $partFile -Force -ErrorAction SilentlyContinue
     throw "Failed to download: $Url"
 }
 
@@ -369,6 +381,7 @@ if (Test-Path $emuCheck) {
             Write-Host "  Everything is downloaded & Desktop icon 'MovieBox TV' is created!"
             Write-Host "  Restart PC once, then double-click 'MovieBox TV' on Desktop -"
             Write-Host "  it will automatically finish installing & opening the app."
+            if (-not $NoLaunch) { Read-Host "Press Enter to close, then restart your PC" }
             return
         }
     }
