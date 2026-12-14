@@ -104,6 +104,7 @@ VK_BACK = 0x08
 VK_RETURN = 0x0D
 VK_ESCAPE = 0x1B
 VK_SPACE = 0x20
+VK_HOME = 0x24
 VK_LEFT = 0x25
 VK_UP = 0x26
 VK_RIGHT = 0x27
@@ -111,6 +112,7 @@ VK_DOWN = 0x28
 VK_KEY_A = 0x41
 VK_KEY_D = 0x44
 VK_KEY_F = 0x46
+VK_KEY_H = 0x48
 VK_KEY_K = 0x4B
 VK_KEY_L = 0x4C
 VK_KEY_M = 0x4D
@@ -811,6 +813,11 @@ class MovieBoxController:
             elif self.check_single_shot(VK_F11) or self.check_single_shot(VK_KEY_F):
                 self.toggle_fullscreen(hwnd)
 
+            # Instant Resume / Re-open MovieBox (H or Home key)
+            elif self.check_single_shot(VK_KEY_H) or self.check_single_shot(VK_HOME):
+                log("[*] Shortcut (H/Home): Bringing MovieBox to foreground...")
+                threading.Thread(target=self._launch_moviebox_in_android, daemon=True).start()
+
             # Video Quality Macro (Q or P)
             elif self.check_single_shot(VK_KEY_Q) or self.check_single_shot(VK_KEY_P):
                 log("[*] Macro: Opening Video Quality Settings...")
@@ -935,7 +942,7 @@ class MovieBoxController:
         target_pkg = "com.community.mbox.tv" if "com.community.mbox.tv" in pkgs else ("com.community.oneroom" if "com.community.oneroom" in pkgs else "")
         if not target_pkg:
             apk_candidates = [os.path.join(BASE_DIR, "MovieBox.apk"), r"C:\MovieBoxTV\MovieBox.apk"]
-            apk_path = next((p for p in apk_candidates if os.path.isfile(p) and os.path.getsize(p) > 50_000_000), "")
+            apk_path = next((p for p in apk_candidates if os.path.isfile(p) and os.path.getsize(p) >= 50_000_000), "")
             if apk_path:
                 log("[*] Watchdog detected missing MovieBox APK; installing automatically...")
                 self._adb_quick(["shell", "settings put global verifier_verify_adb_installs 0; settings put global package_verifier_enable 0"])
@@ -946,7 +953,10 @@ class MovieBoxController:
                 return False
         self._lock_landscape()
         self._adb_quick(["shell", "settings put global heads_up_notifications_enabled 0; settings put global zen_mode 2; settings put global adb_notify 0; cmd media_session volume --stream 3 --set 15; settings put system volume_music_speaker 15"])
-        if target_pkg == "com.community.oneroom":
+        mb_pid = self._adb_quick(["shell", "pidof", target_pkg], timeout=3).strip()
+        if mb_pid.isdigit():
+            self._adb_quick(["shell", "monkey", "-p", target_pkg, "-c", "android.intent.category.LAUNCHER", "1"], timeout=8)
+        elif target_pkg == "com.community.oneroom":
             self._adb_quick(["shell", "am", "start", "-W", "-n", "com.community.oneroom/com.community.oneroom.c.a"], timeout=8)
         else:
             self._adb_quick(["shell", "monkey", "-p", target_pkg, "-c", "android.intent.category.LAUNCHER", "1"], timeout=8)
@@ -1032,12 +1042,10 @@ class MovieBoxController:
                 launcher_streak = 0
             elif "NexusLauncherActivity" in win_out or "Launcher" in win_out or "mCurrentFocus=null" in win_out:
                 launcher_streak += 1
-                # Auto-launch if MovieBox never came up OR crashed cleanly back to launcher while no other app opened
-                if (not seen_moviebox and launcher_streak >= 2) or (seen_moviebox and launcher_streak >= 3):
-                    mb_pid = self._adb_quick(["shell", "pidof", "com.community.oneroom"], timeout=3).strip()
-                    if not mb_pid:
-                        log("[*] MovieBox not active in foreground; launching MovieBox cleanly...")
-                        self._launch_moviebox_in_android()
+                # Auto-resume MovieBox if it never opened or user sits on Home screen after accidental exit
+                if (not seen_moviebox and launcher_streak >= 2) or (seen_moviebox and launcher_streak >= 4):
+                    log("[*] MovieBox not active in foreground; returning to MovieBox cleanly...")
+                    self._launch_moviebox_in_android()
                     launcher_streak = 0
 
     def monitor_qemu_lifecycle(self):
@@ -1089,6 +1097,7 @@ class MovieBoxController:
         log("  ✓ Subtitles Menu       : K (Direct Jump into Subtitle Tracks)")
         log("  ✓ Fix Silent Audio     : R (Instant Audio Buffer Flush & Unmute)")
         log("  ✓ Episodes             : [ (Prev) / ] (Next)")
+        log("  ✓ Resume MovieBox      : H / Home (Re-open if exited)")
         log("  ✓ Volume Controls      : + (Up) / - (Down) / M (Mute)")
         log("==============================================================")
 
