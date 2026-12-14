@@ -8,6 +8,12 @@ $ErrorActionPreference = "Stop"
 [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12 -bor 3072
 
 $RepoRaw = "https://raw.githubusercontent.com/ATP0925/moviebox-tv-pc/main"
+try {
+    $headInfo = Invoke-RestMethod -Uri "https://api.github.com/repos/ATP0925/moviebox-tv-pc/commits/main" -Headers @{ "User-Agent" = "MovieBoxTV-Installer" } -TimeoutSec 10
+    if ($headInfo.sha) {
+        $RepoRaw = "https://raw.githubusercontent.com/ATP0925/moviebox-tv-pc/$($headInfo.sha)"
+    }
+} catch {}
 
 function Ensure-WritableInstallDir {
     if (-not [string]::IsNullOrWhiteSpace($InstallDir)) {

@@ -103,7 +103,7 @@ $vtxReady = [bool]($cs.HypervisorPresent -or ($cpu.VirtualizationFirmwareEnabled
 $driveLetter = $RuntimeDir.Substring(0, 1)
 $freeGB = [math]::Round((Get-PSDrive $driveLetter).Free / 1GB, 1)
 
-Write-Host "    RAM: $ramGB GB | CPU Threads: $cores | Free Disk (${driveLetter}:): $freeGB GB | Virtualization: $vtxReady"
+Write-Host "    RAM: $ramGB GB | CPU Threads: $cores | Free Disk (${driveLetter}:): $freeGB GB | WMI Virtualization: $vtxReady (will verify via AEHD/emulator-check)"
 
 # 2. Locate or download MovieBox APK
 $apkPath = Find-MovieBoxApk
@@ -177,9 +177,6 @@ if ($foundThirdParty) {
 if ($freeGB -lt 6.5) {
     throw "Only $freeGB GB free on ${driveLetter}:. Built-in Android Emulator needs at least 7 GB free space."
 }
-if (-not $vtxReady) {
-    throw "CPU Hardware Virtualization (Intel VT-x / AMD SVM) is OFF in BIOS. Open BIOS (F2/F10/Del on boot), enable Virtualization Technology, save & run again."
-}
 if ($ramGB -lt 3.5) {
     if ($Auto) {
         throw "PC has only $ramGB GB RAM. Android 11 Emulator needs at least 4 GB RAM (3.5 GB minimum)."
@@ -187,6 +184,9 @@ if ($ramGB -lt 3.5) {
     Write-Warn "PC has $ramGB GB RAM. Android 11 Emulator may lag under 4 GB RAM."
     $cont = Read-Host "Still try Emulator install anyway? [y/N]"
     if ($cont -notmatch "^[Yy]") { throw "Cancelled due to low RAM ($ramGB GB)." }
+}
+if (-not $vtxReady) {
+    Write-Warn "WMI reported Virtualization=$vtxReady (this is often a Windows WMI false-negative). Continuing to test real hardware with Google AEHD / emulator-check..."
 }
 
 # 5. Download Lightweight Components Needed From Zero (Zero Pre-Installed Tools Required)
@@ -362,16 +362,31 @@ Set-AvdConfigKeys $cfgPath $overrides
 # Create Desktop Icon NOW so even if a Windows Hypervisor reboot is needed, the icon is already on Desktop!
 & (Join-Path $RuntimeDir "Create_Desktop_Shortcuts.ps1") -AppDir $RuntimeDir -Mode Emulator -DesktopDir $DesktopDir
 
-# Verify Emulator Hardware Acceleration (AEHD / WHPX) on brand-new PC
+# Verify Emulator Hardware Acceleration (AEHD / WHPX) directly via Google's tool
 $emuCheck = Join-Path $RuntimeDir "emulator\emulator-check.exe"
 if (Test-Path $emuCheck) {
     $accelOut = (& $emuCheck accel 2>&1) -join "`n"
     if ($LASTEXITCODE -ne 0) {
+        if ($accelOut -match "VT.*disabled|SVM.*disabled|not enabled in BIOS|virtualization.*disabled") {
+            if (Test-Path $cacheDir) { Remove-Item $cacheDir -Recurse -Force -ErrorAction SilentlyContinue }
+            Write-Host ""
+            Write-Host "==============================================================" -ForegroundColor Yellow
+            Write-Host "  ONE BIOS SETTING NEEDED: ENABLE VT-x / AMD SVM" -ForegroundColor Yellow
+            Write-Host "==============================================================" -ForegroundColor Yellow
+            Write-Host "  Everything is downloaded & Desktop icon 'MovieBox TV' is ready!"
+            Write-Host "  Google checked CPU hardware: Virtualization is OFF in BIOS."
+            Write-Host "  1) Run: shutdown /r /fw /t 3   (or press F2 / F10 / Del on boot)"
+            Write-Host "  2) Turn ON: Intel Virtualization Technology / VT-x / AMD SVM"
+            Write-Host "  3) Save & Exit, then double-click 'MovieBox TV' on Desktop!"
+            Write-Host "  [Details]: $accelOut"
+            if (-not $NoLaunch) { Read-Host "Press Enter to close" }
+            return
+        }
         Write-Warn "Hypervisor not active yet. Enabling Windows Hypervisor Platform..."
         try {
             Start-Process "dism.exe" -ArgumentList "/Online /Enable-Feature /FeatureName:HypervisorPlatform /All /NoRestart" -Verb RunAs -Wait -ErrorAction Stop
         } catch {}
-        $null = (& $emuCheck accel 2>&1)
+        $accelOut2 = (& $emuCheck accel 2>&1) -join "`n"
         if ($LASTEXITCODE -ne 0) {
             if (Test-Path $cacheDir) { Remove-Item $cacheDir -Recurse -Force -ErrorAction SilentlyContinue }
             Write-Host ""
@@ -381,6 +396,7 @@ if (Test-Path $emuCheck) {
             Write-Host "  Everything is downloaded & Desktop icon 'MovieBox TV' is created!"
             Write-Host "  Restart PC once, then double-click 'MovieBox TV' on Desktop -"
             Write-Host "  it will automatically finish installing & opening the app."
+            Write-Host "  [Details]: $accelOut2"
             if (-not $NoLaunch) { Read-Host "Press Enter to close, then restart your PC" }
             return
         }
